@@ -97,3 +97,52 @@ learned within 500 steps; S (the helper's parking cell) is the hard token,
 B follows from S (99% given the true S under teacher forcing, 95% free-run);
 the curve had not flattened at 2000 steps. Full 40k-step runs submitted
 (seq and par decoding), see entry 4.
+
+## 4. Adversarial review of v1 and the v1.1 changes (2026-09-07)
+
+Four independent review passes (Rust classifier, Python reference, trainer,
+data semantics) after the smoke gate. The classifiers held: the Rust
+`analyze` agreed with an explicit brute-force enumeration of ALL optimal
+sequences on 276,349 candidates (26,134 accepted; 5x5 to 16x16, 0 to 150
+walls), the Python reference on 91,530 exhaustive 6x6 candidates plus 3,200
+random ones — zero disagreements anywhere. Confirmed code defects, all fixed
+and pinned by tests (Rust suite now 13 delpi tests, Python 18): a u8 overflow
+that turned impossible caps into an EMPTY dataset with exit 0; an infinite
+loop when `--walls` exceeds the board's placeable segments; manifest git
+provenance from a hard-coded path; verifier gaps (manifest counts, split
+ranges, record order, caps block never validated); trainer resume bugs
+(best-val weights not restored, `best.pt` resume silently restarting at step
+0), non-atomic checkpoints, and a physics check that accepted a wall stop as
+the dependent slide.
+
+Two data findings change how results must be read (numbers reproduced with
+`pyref/baselines.py --data-dir data/<tier>_v1 --split test`,
+`results/baselines_simple_v1.json` / `baselines_multi_v1.json`, and the
+duplicate count `results/dup_marks_v1.json`):
+
+| v1 test split (8000 rows) | simple | multi |
+|---|---|---|
+| helper-blind geometric solver, exact (S,B) | 0.995 (unique candidate on 0.988) | not defined (mover pre-slides) |
+| train-lookup on (p1,p2,T): coverage | 0.2735 | 0.0181 |
+| train-lookup: exact-6 overall | 0.2706 | 0.0044 |
+| duplicate (robots,target,cot) groups / instances | 18594 / 45480 of 160000 | 401 / 848 |
+| groups spanning train and val/test | 3990 | 63 |
+
+Reading: in the simple tier the subgoal is a function of (mover, target,
+walls) alone — the helper's start decides only whether the instance exists —
+so simple-tier accuracy is not evidence of reasoning about the helper; and
+because the answer is nearly board-independent, 27% of v1 held-out rows had
+their exact marks-and-answer in train on another board. The 2000-step smoke
+of entry 3 (86.0% exact-6) is therefore inflated by up to those 27 points.
+The multi tier has neither problem.
+
+v1.1 (SPEC.md v1.1, engine commit ead6457): global de-duplication of
+(robots, target, cot) across boards (default on), two per-instance clarity
+statistics — `alt_subgoals_dplus1` (other dependent pairs reachable one move
+above optimal; smoke: 69% of simple and 58% of multi instances have none)
+and `blind_candidates` (subgoals a helper-blind solver would consider; 1 on
+98.5% of simple instances) — with opt-in filters `--max-alt-subgoals` and
+`--min-blind-candidates`; both fields are re-derived by the verifier.
+Every training result now carries the two baselines and a breakdown of the
+test metrics by these statistics. Generation cost rose ~3.5x per board
+(the dedup pool scans four times more targets); still minutes.

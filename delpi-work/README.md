@@ -11,7 +11,7 @@ running log of results; numbers only from files under `results/`).
 | `PLAN.md`, `SPEC.md`, `FINDINGS.md` | plan, contract, results log |
 | `reference/delpi-lab/` | untouched copies of the delpi-lab scripts the trainer is ported from (`chain_maze.py`, `cot_maze.py`, `maze_probe.py`, their README/RESULTS) |
 | `reference/proto_yield_2026-09-07.py` | the yield prototype that sized the generator design |
-| `pyref/` | independent Python reference: `joint_bfs.py` (classifier), `verify_delpi.py` (100%-agreement gate on generated data), `stats_delpi.py`, `render_delpi.py`, `test_pyref.py` |
+| `pyref/` | independent Python reference: `joint_bfs.py` (classifier + clarity statistics), `verify_delpi.py` (100%-agreement gate on generated data), `stats_delpi.py`, `render_delpi.py`, `baselines.py` (helper-blind and train-lookup baselines), `test_pyref.py` |
 | `train/` | `cot_rr.py` (the CoT model + training/eval), `data.py` (loader), `smoke_synthetic.py` |
 | `jobs/` | Slurm scripts: `gen.slurm`, `train_smoke.slurm`, `train.slurm` |
 | `data/` | generated datasets (gitignored): `simple/`, `multi/`, each `boards.jsonl` + `instances.jsonl` + `manifest.json` |
@@ -52,4 +52,6 @@ row 9    |S < < < < < < < < < < H       T = target        (7,8)  -> id 135
 Moves: H left to S (wall), M down to B (stopped by H at S), M right to T
 (wall). CoT = three segments of (from, to) cell ids, plan order:
 `82 135 | 157 146 | 82 130`. Only S and B require planning; the other four
-ids are read off the board marks.
+ids are read off the board marks. Read FINDINGS entry 4 before quoting a
+simple-tier accuracy: a helper-blind geometric solver already scores 99.5%
+there, so the multi tier carries the evidence about subgoal reasoning.

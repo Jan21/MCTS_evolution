@@ -1,0 +1,45 @@
+{
+  "data_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/simple_v1",
+  "tier": "simple",
+  "caps": {
+    "helper_max": 1,
+    "pre_max": 0,
+    "post_min": 1,
+    "post_max": 1,
+    "dmin": 3,
+    "dmax": 3
+  },
+  "split": "test",
+  "train_split": "train",
+  "n_rows_in_split": 8000,
+  "n_rows_evaluated": 8000,
+  "limit": null,
+  "helper_blind": {
+    "applicable": true,
+    "n_evaluated": 8000,
+    "acc_S": 0.995,
+    "acc_B": 0.995,
+    "acc_exact_SB": 0.995,
+    "frac_exactly_one_candidate": 0.98825,
+    "n_no_candidate": 0,
+    "true_pair_in_candidate_set": 1.0,
+    "candidate_count_histogram": {
+      "1": 7906,
+      "2": 94
+    }
+  },
+  "train_lookup": {
+    "n_evaluated": 8000,
+    "n_train_rows": 144000,
+    "n_distinct_keys": 121352,
+    "coverage": 0.2735,
+    "n_covered": 2188,
+    "exact6_on_covered": 0.989488,
+    "exact6_overall": 0.270625
+  },
+  "definitions": {
+    "helper_blind": "SPEC \u00a73b: predict (S, B) as the unique (B',S') pair for which the mover alone, with a static blocker on S', reaches T in two slides (causal robot stop on B', then a wall slide to T); ties broken on the lowest S cell id; p2 never read.",
+    "train_lookup": "most common cot per (robots, target) key over the train split (ties: lexicographically smallest cot); coverage = share of evaluated rows whose key occurs in train; exact6 = all six cot tokens equal."
+  },
+  "wall_clock_s": 9.75
+}
