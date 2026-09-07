@@ -8,7 +8,10 @@ Reads the generator output of SPEC §6 (`boards.jsonl`, `instances.jsonl`,
     marked (a pure-numpy re-derivation of `simulate.wall_sets`; the equality is
     checked by `selftest_wall_ids`);
   * per instance: the three mark ids (p1, p2, T), the six CoT ids
-    [p1, T, p2, S, p1, B], d*, and the split.
+    [p1, T, p2, S, p1, B], d*, the split, and the optional per-instance integer
+    fields of `OPTIONAL_INT_FIELDS` (the SPEC §3b clarity statistics plus the
+    SPEC §6 leg counts helper_slides / mover_pre / mover_post) that the trainer
+    breaks its final metrics down by.
 
 It also supplies the slide physics used by the trainer's plan check.
 `FastPhysics` precomputes, per board and direction, the wall-only stop cell of
@@ -46,6 +49,21 @@ def _import_simulate():
     import simulate  # noqa: E402
 
     return simulate
+
+
+# SPEC §6 optional per-instance integer fields, exposed as [N] int64 arrays on
+# `Split` under the attribute name on the right.  The array is None when NO
+# record of the split carries the key, and -1 on the rows where the key is
+# missing or the JSON value is null (e.g. `blind_candidates` on the multi
+# tier).  The trainer's final by_group / by_clarity breakdowns iterate this
+# mapping, so adding a generator field here is enough to make it groupable.
+OPTIONAL_INT_FIELDS = {
+    "alt_subgoals_dplus1": "alt_subgoals",
+    "blind_candidates": "blind_candidates",
+    "helper_slides": "helper_slides",
+    "mover_pre": "mover_pre",
+    "mover_post": "mover_post",
+}
 
 
 # ------------------------------------------------------------- wall config ids
@@ -495,6 +513,11 @@ class Split:
     # with -1 wherever the value was JSON null or the key was missing.
     alt_subgoals: Optional[np.ndarray] = None
     blind_candidates: Optional[np.ndarray] = None
+    # SPEC §6 leg counts, same encoding (None when the key is absent from every
+    # record of the split, -1 on a row whose value was missing or null).
+    helper_slides: Optional[np.ndarray] = None
+    mover_pre: Optional[np.ndarray] = None
+    mover_post: Optional[np.ndarray] = None
     _phys: Dict[int, FastPhysics] = field(default_factory=dict)
     physics_cls: type = FastPhysics
 
@@ -522,9 +545,8 @@ class Split:
             name=self.name, wall=self.wall, board_of=self.board_of[idx],
             marks=self.marks[idx], cot=self.cot[idx], d_star=self.d_star[idx],
             boards=self.boards, instances=[self.instances[i] for i in idx],
-            alt_subgoals=None if self.alt_subgoals is None else self.alt_subgoals[idx],
-            blind_candidates=(None if self.blind_candidates is None
-                              else self.blind_candidates[idx]),
+            **{attr: (None if getattr(self, attr) is None else getattr(self, attr)[idx])
+               for attr in OPTIONAL_INT_FIELDS.values()},
             _phys=self._phys, physics_cls=self.physics_cls,
         )
 
@@ -604,10 +626,9 @@ class DelpiData:
             marks = np.zeros((len(irecs), 3), np.int64)
             cot = np.zeros((len(irecs), 6), np.int64)
             dst = np.zeros(len(irecs), np.int64)
-            # SPEC 6 v1.1 optional fields; -1 encodes "null / missing".
-            alt = np.full(len(irecs), -1, np.int64)
-            blind = np.full(len(irecs), -1, np.int64)
-            has_alt = has_blind = False
+            # SPEC 6 optional fields; -1 encodes "null / missing".
+            opt_arr = {k: np.full(len(irecs), -1, np.int64) for k in OPTIONAL_INT_FIELDS}
+            opt_has = {k: False for k in OPTIONAL_INT_FIELDS}
             nn = self.n
             for i, r in enumerate(irecs):
                 env = int(r["env_id"])
@@ -619,21 +640,17 @@ class DelpiData:
                 marks[i] = (my * nn + mx, hy * nn + hx, ty * nn + tx)
                 cot[i] = r["cot"]
                 dst[i] = int(r["d_star"])
-                if "alt_subgoals_dplus1" in r:
-                    has_alt = True
-                    v = r["alt_subgoals_dplus1"]
-                    if v is not None:
-                        alt[i] = int(v)
-                if "blind_candidates" in r:
-                    has_blind = True
-                    v = r["blind_candidates"]
-                    if v is not None:
-                        blind[i] = int(v)
+                for key in OPTIONAL_INT_FIELDS:
+                    if key in r:
+                        opt_has[key] = True
+                        v = r[key]
+                        if v is not None:
+                            opt_arr[key][i] = int(v)
             self.splits[name] = Split(
                 name=name, wall=wall, board_of=bo, marks=marks, cot=cot,
                 d_star=dst, boards=brecs, instances=irecs,
-                alt_subgoals=alt if has_alt else None,
-                blind_candidates=blind if has_blind else None,
+                **{attr: (opt_arr[key] if opt_has[key] else None)
+                   for key, attr in OPTIONAL_INT_FIELDS.items()},
                 physics_cls=self.physics_cls,
             )
         if validate:

@@ -1,0 +1,39 @@
+# multi_seq_s0  row 6582  split test  env 19822
+checkpoint: data/ckpt/multi_seq_s0/best.pt
+exact-6: WRONG
+
+## instance record (instances.jsonl)
+{"alt_subgoals_dplus1": 1, "blind_candidates": null, "bottleneck": [9, 0], "cot": [69, 180, 26, 10, 69, 9], "d_star": 5, "dep_dir": 3, "env_id": 19822, "helper_slides": 1, "mover_post": 2, "mover_pre": 1, "moves": [[1, 0], [0, 0], [0, 3], [0, 1], [0, 2]], "n_optimal_paths": 2, "robots": [[5, 4], [10, 1]], "split": "test", "support": [10, 0], "target": [4, 11]}
+
+marks: M(p1) 69 (5,4)  H(p2) 26 (10,1)  T 180 (4,11)  d* 5
+
+## free-run predictions vs truth
+ t  role                       fed prefix                 pred         true         ok      p(true)  rank   p(pred)
+ 0  mover start / mover start  []                         69 (5,4)     69 (5,4)     OK            1     1         1
+ 1  mover->T / target          [69]                       180 (4,11)   180 (4,11)   OK            1     1         1
+ 2  helper start / helper start [69, 180]                  26 (10,1)    26 (10,1)    OK            1     1         1
+ 3  helper->S / support S      [69, 180, 26]              5 (5,0)      10 (10,0)    WRONG  0.004152    12    0.5212
+ 4  mover start / mover start  [69, 180, 26, 5]           69 (5,4)     69 (5,4)     OK            1     1         1
+ 5  mover->B / bottleneck B    [69, 180, 26, 5, 69]       6 (6,0)      9 (9,0)      WRONG 5.673e-06     4         1
+predicted cot: [69, 180, 26, 5, 69, 6]
+true      cot: [69, 180, 26, 10, 69, 9]
+
+## per-step top-5 cells
+t0 mover start    69 (5,4) p=1.0000  213 (5,13) p=0.0000  5 (5,0) p=0.0000  37 (5,2) p=0.0000  144 (0,9) p=0.0000
+t1 mover->T       180 (4,11) p=1.0000  37 (5,2) p=0.0000  203 (11,12) p=0.0000  187 (11,11) p=0.0000  182 (6,11) p=0.0000
+t2 helper start   26 (10,1) p=1.0000  23 (7,1) p=0.0000  24 (8,1) p=0.0000  58 (10,3) p=0.0000  16 (0,1) p=0.0000
+t3 helper->S      5 (5,0) p=0.5212  245 (5,15) p=0.1660  7 (7,0) p=0.1256  165 (5,10) p=0.0463  247 (7,15) p=0.0234
+t4 mover start    69 (5,4) p=1.0000  71 (7,4) p=0.0000  213 (5,13) p=0.0000  37 (5,2) p=0.0000  84 (4,5) p=0.0000
+t5 mover->B       6 (6,0) p=1.0000  4 (4,0) p=0.0000  21 (5,1) p=0.0000  9 (9,0) p=0.0000  246 (6,15) p=0.0000
+
+## plan
+true moves (record 'moves', replayed with data.FastPhysics):
+  1. H up    26 (10,1) -> 10 (10,0)
+  2. M up    69 (5,4) -> 5 (5,0)
+  3. M right 5 (5,0) -> 9 (9,0)   (stopped by the other robot)
+  4. M down  9 (9,0) -> 185 (9,11)
+  5. M left  185 (9,11) -> 180 (4,11)
+predicted plan: S' 5 (5,0)  B' 6 (6,0)
+  data.plan_check: valid=False optimal=False slides=None legs(approach, leg3)=[None, None]  (d* 5)
+  traced replay:   valid=False optimal=False slides=None (no wall-slide leg from B to T with the helper on S)
+  trace agrees with data.plan_check: True

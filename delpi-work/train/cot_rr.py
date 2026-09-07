@@ -22,11 +22,28 @@ replays the predicted (S, B) plan with the reference slide physics.  Every
 reported rate is defined in `METRIC_DEFS` (SPEC §9), printed at startup and
 stored in the results JSON; the final test evaluation adds the two SPEC §9
 baselines and, when the data carries the SPEC §3b clarity fields, a breakdown
-by `alt_subgoals_dplus1` and `blind_candidates`.
+by `alt_subgoals_dplus1` and `blind_candidates`, a `by_group` breakdown by the
+generator's structural fields (d_star, helper_slides, mover_pre, mover_post) and
+free-run top-5 / mean-rank statistics for S and B.
+
+Optional knobs (all default to the previous behaviour):
+
+  --curriculum dstar   staged sampling by d* (delpi-lab `tcurr` style): batches
+                       are drawn only from train rows with d_star <= the stage
+                       cap, caps CURRICULUM_DSTAR_CAPS over the step fractions
+                       CURRICULUM_FRACS; degenerates to no curriculum when every
+                       row is under the first cap (e.g. the simple tier, d*=3).
+  --amp                bf16 autocast (forward/loss and eval) with fp32 master
+                       weights plus TF32 matmuls -- CUDA only, a no-op on CPU.
+  --pretrained PATH    initialise the MODEL WEIGHTS ONLY from a checkpoint
+                       (step 0, fresh optimizer, no best_state seeding); unlike
+                       --ckpt, which resumes a run.
+  --innerT-eval N      evaluate with N inner iterations instead of --innerT.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -66,7 +83,26 @@ METRIC_DEFS = {
     "baselines.blind_geometric": ("SPEC §3b helper-blind two-slide solver, ties broken "
                                   "by lowest S'; coverage = rows with >=1 candidate, "
                                   "unique = rows with exactly one."),
+    "top5_S": ("free-run: the true support S is among the 5 highest-scoring cells of "
+               "the S step's logits (the model's own earlier predictions are fed back)."),
+    "top5_B": "free-run: the true bottleneck B is among the top 5 cells of the B step.",
+    "rank_S_mean": ("free-run: mean 1-based rank of the true S among all cells at the S "
+                    "step (1 = argmax; `rank_S_median`, `rank_B_mean`, `rank_B_median` "
+                    "are the same statistic for the median / for B)."),
+    "by_group": ("final test evaluation only: exact6 / acc_S / acc_B and, on the "
+                 "physics-replayed subset, valid / optimal, split by every value of the "
+                 "generator fields d_star, helper_slides, mover_pre, mover_post; a field "
+                 "absent from the records is skipped."),
+    "innerT_eval": ("number of weight-tied inner iterations used at EVAL time when it "
+                    "differs from the trained --innerT (--innerT-eval)."),
 }
+
+# Curriculum (delpi-lab `tcurr`, reference/delpi-lab/maze_probe.py:177-192): four
+# stages of growing difficulty over fixed fractions of the step budget.  Here the
+# difficulty axis is d* and the iteration count is NOT staged (delpi-lab couples
+# the two; FINDINGS 6 asks for the d*-ordered curriculum only).
+CURRICULUM_DSTAR_CAPS = (4, 5, 6, 8)
+CURRICULUM_FRACS = (0.15, 0.20, 0.25, 0.40)
 
 
 # ------------------------------------------------------------------- model
@@ -153,6 +189,86 @@ def pick_device(name: str) -> torch.device:
     return torch.device(name)
 
 
+def amp_enabled(args, dev) -> bool:
+    """True iff bf16 autocast is actually active (CUDA only; CPU is a no-op)."""
+    return bool(getattr(args, "amp", False) and torch.device(dev).type == "cuda")
+
+
+def amp_ctx(args, dev):
+    """bf16 autocast when --amp is on and the device is CUDA, else nothing.
+
+    Parameters stay fp32 (autocast casts the ops, not the weights), so the
+    optimizer keeps fp32 master weights; bf16 needs no GradScaler.
+    """
+    if amp_enabled(args, dev):
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def enable_tf32() -> None:
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+
+@contextlib.contextmanager
+def eval_innerT(model, args):
+    """Temporarily run the model with --innerT-eval inner iterations."""
+    want = int(getattr(args, "innerT_eval", 0) or model.innerT)
+    old = model.innerT
+    model.innerT = want
+    try:
+        yield want
+    finally:
+        model.innerT = old
+
+
+class DstarCurriculum:
+    """Staged sampling pools by d* (delpi-lab `tcurr` style, SPEC-free knob).
+
+    Stage `i` draws batch rows uniformly from the train rows with
+    `d_star <= caps[i]`; stage boundaries are the cumulative sums of
+    `int(frac * steps)`.  A cap at or above the data's maximum d* means "all
+    rows", so on the simple tier (every row d* = 3) all four pools are the full
+    train split and the curriculum is a no-op.  A pool that would be EMPTY (cap
+    below the data's minimum d*) falls back to the first later non-empty pool.
+    """
+
+    def __init__(self, d_star, steps: int, dev, caps=CURRICULUM_DSTAR_CAPS,
+                 fracs=CURRICULUM_FRACS):
+        d = np.asarray(d_star)
+        self.caps = [int(c) for c in caps]
+        self.fracs = [float(f) for f in fracs]
+        self.bounds = np.cumsum([int(f * steps) for f in self.fracs])
+        allrows = np.arange(len(d))
+        raw = [np.nonzero(d <= c)[0] for c in self.caps]
+        self.raw_sizes = [int(len(r)) for r in raw]
+        pools = []
+        for i, r in enumerate(raw):
+            if len(r) == 0:
+                r = next((q for q in raw[i + 1:] if len(q)), allrows)
+            pools.append(r)
+        self.sizes = [int(len(p)) for p in pools]
+        self.pools = [torch.as_tensor(p, device=dev) for p in pools]
+        self.excluded = int((d > self.caps[-1]).sum())
+        self.d_min = int(d.min()) if len(d) else -1
+        self.d_max = int(d.max()) if len(d) else -1
+
+    def stage(self, step: int) -> int:
+        return int(min(np.searchsorted(self.bounds, step, side="right"),
+                       len(self.caps) - 1))
+
+    def batch(self, bs: int, step: int, dev):
+        pool = self.pools[self.stage(step)]
+        return pool[torch.randint(0, len(pool), (bs,), device=dev)]
+
+    def info(self) -> dict:
+        return {"kind": "dstar", "caps": self.caps, "fracs": self.fracs,
+                "bounds": [int(b) for b in self.bounds],
+                "pool_rows": self.sizes, "rows_at_cap": self.raw_sizes,
+                "train_d_star_min": self.d_min, "train_d_star_max": self.d_max,
+                "rows_above_last_cap": self.excluded}
+
+
 def atomic_json(path: str, obj) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
@@ -201,20 +317,21 @@ def predict(model, st: SplitTensors, args, rows: np.ndarray, teacher_forced: boo
     for i in range(0, len(rows), args.evalbs):
         chunk = torch.as_tensor(rows[i:i + args.evalbs], device=dev)
         wall, marks = st.grid_inputs(chunk)
-        mz = model.grid(wall, marks)
         tgt = st.cot[chunk]
-        if args.mode == "par":
-            pred = model.forward_par(mz).argmax(-1)
-        else:
-            prev = torch.zeros(len(chunk), 0, dtype=torch.long, device=dev)
-            preds = []
-            for t in range(model.ncot):
-                lg = model.step_seq(mz, prev)
-                p = lg.argmax(-1)
-                preds.append(p)
-                nxt = tgt[:, t] if teacher_forced else p
-                prev = torch.cat([prev, nxt[:, None]], 1)
-            pred = torch.stack(preds, 1)
+        with amp_ctx(args, dev):
+            mz = model.grid(wall, marks)
+            if args.mode == "par":
+                pred = model.forward_par(mz).argmax(-1)
+            else:
+                prev = torch.zeros(len(chunk), 0, dtype=torch.long, device=dev)
+                preds = []
+                for t in range(model.ncot):
+                    lg = model.step_seq(mz, prev)
+                    p = lg.argmax(-1)
+                    preds.append(p)
+                    nxt = tgt[:, t] if teacher_forced else p
+                    prev = torch.cat([prev, nxt[:, None]], 1)
+                pred = torch.stack(preds, 1)
         outs.append(pred.cpu().numpy())
     return np.concatenate(outs, 0) if outs else np.zeros((0, model.ncot), np.int64)
 
@@ -287,6 +404,100 @@ def clarity_breakdown(st: SplitTensors, rows: np.ndarray, hit: np.ndarray,
     return out
 
 
+# Structural generator fields the final test evaluation breaks the metrics down
+# by (SPEC §6).  `d_star` is always present; the other three are optional
+# `Split` attributes (None when the records do not carry them).
+GROUP_FIELDS = ("d_star", "helper_slides", "mover_pre", "mover_post")
+
+
+def group_breakdown(st: SplitTensors, rows: np.ndarray, hit: np.ndarray,
+                    sel: Optional[np.ndarray], vmask, omask,
+                    maxvals: int = 32) -> dict:
+    """exact6 / acc_S / acc_B (and valid / optimal on the replayed subset) per
+    value of every GROUP_FIELDS field present in the data.
+
+    A field that is absent (attribute missing or None), null on every row, or
+    that takes more than `maxvals` distinct values is skipped.
+    """
+    out: dict = {}
+    for name in GROUP_FIELDS:
+        arr = getattr(st.sp, name, None)
+        if arr is None:
+            continue
+        vals = np.asarray(arr)[rows]
+        present = np.unique(vals[vals >= 0])
+        if len(present) == 0 or len(present) > maxvals:
+            continue
+        d = {}
+        for v in present:
+            mask = vals == v
+            g = {"n": int(mask.sum()),
+                 "exact6": round(float(hit[mask].all(1).mean()), 4),
+                 "acc_S": round(float(hit[mask][:, 3].mean()), 4),
+                 "acc_B": round(float(hit[mask][:, 5].mean()), 4)}
+            if sel is not None and len(sel):
+                sm = mask[sel]
+                g["phys_n"] = int(sm.sum())
+                if sm.any():
+                    g["valid"] = round(float(vmask[sm].mean()), 4)
+                    g["optimal"] = round(float(omask[sm].mean()), 4)
+            d[str(int(v))] = g
+        out[name] = d
+    return out
+
+
+# CoT positions whose logits the rank statistics look at (SPEC §3 layout).
+RANK_POS = (("S", 3), ("B", 5))
+
+
+@torch.no_grad()
+def rank_metrics(model, st: SplitTensors, args, rows: np.ndarray, k: int = 5) -> dict:
+    """Free-run top-k hit rates and rank of the true id for S and B.
+
+    Decoding is the SAME free run as `predict` (the model's own predictions are
+    fed back), so the S logits are conditioned on the predicted [p1, T, p2] and
+    the B logits on the predicted prefix including S.  The rank is 1-based over
+    all `ncell` cells: 1 means the true id is the argmax, so `top5_* >= acc_*`.
+    """
+    dev = st.wall.device
+    hits = {name: 0 for name, _ in RANK_POS}
+    ranks = {name: [] for name, _ in RANK_POS}
+    for i in range(0, len(rows), args.evalbs):
+        chunk = torch.as_tensor(rows[i:i + args.evalbs], device=dev)
+        wall, marks = st.grid_inputs(chunk)
+        logits = {}
+        with amp_ctx(args, dev):
+            mz = model.grid(wall, marks)
+            if args.mode == "par":
+                lg_all = model.forward_par(mz)
+                for name, t in RANK_POS:
+                    logits[name] = lg_all[:, t]
+            else:
+                prev = torch.zeros(len(chunk), 0, dtype=torch.long, device=dev)
+                for t in range(model.ncot):
+                    lg = model.step_seq(mz, prev)
+                    for name, tt in RANK_POS:
+                        if tt == t:
+                            logits[name] = lg
+                    prev = torch.cat([prev, lg.argmax(-1)[:, None]], 1)
+        tgt = st.cot[chunk]
+        for name, t in RANK_POS:
+            lg = logits[name].float()
+            true = tgt[:, t:t + 1]
+            rank = (lg > lg.gather(1, true)).sum(1) + 1
+            hits[name] += int((rank <= k).sum().item())
+            ranks[name].append(rank.cpu().numpy())
+    n = max(1, len(rows))
+    out = {}
+    for name, _ in RANK_POS:
+        r = (np.concatenate(ranks[name]) if ranks[name]
+             else np.zeros(0, np.int64)).astype(np.float64)
+        out[f"top{k}_{name}"] = round(hits[name] / n, 4)
+        out[f"rank_{name}_mean"] = round(float(r.mean()), 4) if len(r) else None
+        out[f"rank_{name}_median"] = round(float(np.median(r)), 4) if len(r) else None
+    return out
+
+
 def eval_rows(st: SplitTensors, args, nmax: int) -> np.ndarray:
     """The rows `evaluate` would score (seeded subsample when nmax < len)."""
     rows = np.arange(len(st))
@@ -300,7 +511,12 @@ def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
              with_tf: bool = False, breakdown: bool = False) -> dict:
     model.eval()
     rows = eval_rows(st, args, nmax)
-    pred = predict(model, st, args, rows, teacher_forced=False)
+    trained_T = model.innerT
+    with eval_innerT(model, args) as used_T:
+        pred = predict(model, st, args, rows, teacher_forced=False)
+        ptf = (predict(model, st, args, rows, teacher_forced=True)
+               if (with_tf and args.mode == "seq") else None)
+        ranks = rank_metrics(model, st, args, rows) if breakdown else None
     tgt = st.sp.cot[rows]
     hit = (pred == tgt)
     m = {
@@ -310,8 +526,9 @@ def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
         "acc_B": round(float(hit[:, 5].mean()), 4),
         "exact6": round(float(hit.all(1).mean()), 4),
     }
-    if with_tf and args.mode == "seq":
-        ptf = predict(model, st, args, rows, teacher_forced=True)
+    if used_T != trained_T:
+        m["innerT_eval"] = int(used_T)
+    if ptf is not None:
         htf = (ptf == tgt)
         m["acc_tok_tf"] = [round(float(x), 4) for x in htf.mean(0)]
         m["exact6_tf"] = round(float(htf.all(1).mean()), 4)
@@ -323,9 +540,14 @@ def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
                  valid=round(float(vmask.sum()) / nsel, 4),
                  optimal=round(float(omask.sum()) / nsel, 4))
     if breakdown:
+        if ranks:
+            m.update(ranks)
         bd = clarity_breakdown(st, rows, hit, sel, vmask, omask)
         if bd:
             m["by_clarity"] = bd
+        bg = group_breakdown(st, rows, hit, sel, vmask, omask)
+        if bg:
+            m["by_group"] = bg
     model.train()
     return m
 
@@ -334,19 +556,23 @@ def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
 
 
 def batch_loss(model, st: SplitTensors, idx, args):
+    """Teacher-forced CoT loss.  Under --amp the forward and the cross entropy
+    run in bf16 autocast (CUDA only); the backward pass happens outside this
+    context, on fp32 parameters."""
     wall, marks = st.grid_inputs(idx)
-    mz = model.grid(wall, marks)
     tgt = st.cot[idx]
-    if args.mode == "par":
-        lg = model.forward_par(mz)
-        return F.cross_entropy(lg.reshape(-1, model.ncell), tgt.reshape(-1))
-    loss = torch.zeros((), device=mz.device)
-    prev = torch.zeros(len(idx), 0, dtype=torch.long, device=mz.device)
-    for t in range(model.ncot):
-        lg = model.step_seq(mz, prev)
-        loss = loss + F.cross_entropy(lg, tgt[:, t])
-        prev = torch.cat([prev, tgt[:, t:t + 1]], 1)   # teacher forcing
-    return loss / model.ncot
+    with amp_ctx(args, wall.device):
+        mz = model.grid(wall, marks)
+        if args.mode == "par":
+            lg = model.forward_par(mz)
+            return F.cross_entropy(lg.reshape(-1, model.ncell), tgt.reshape(-1))
+        loss = torch.zeros((), device=mz.device)
+        prev = torch.zeros(len(idx), 0, dtype=torch.long, device=mz.device)
+        for t in range(model.ncot):
+            lg = model.step_seq(mz, prev)
+            loss = loss + F.cross_entropy(lg, tgt[:, t])
+            prev = torch.cat([prev, tgt[:, t:t + 1]], 1)   # teacher forcing
+        return loss / model.ncot
 
 
 def main(argv=None):
@@ -369,7 +595,19 @@ def main(argv=None):
     ap.add_argument("--device", default="auto")
     ap.add_argument("--max-train", type=int, default=0, help="subsample the train split")
     ap.add_argument("--ckpt", default=None, help="checkpoint to load (resume / eval)")
+    ap.add_argument("--pretrained", default=None,
+                    help="initialise the MODEL WEIGHTS ONLY from this checkpoint "
+                         "(step 0, fresh optimizer, no best_state seeding); "
+                         "--ckpt is the resume flag and overrides it")
     ap.add_argument("--eval-only", action="store_true")
+    ap.add_argument("--curriculum", choices=["none", "dstar"], default="none",
+                    help=f"dstar: staged sampling by d_star, caps "
+                         f"{list(CURRICULUM_DSTAR_CAPS)} over step fractions "
+                         f"{list(CURRICULUM_FRACS)} (delpi-lab tcurr style)")
+    ap.add_argument("--amp", action="store_true",
+                    help="bf16 autocast + TF32 matmuls on CUDA (no-op on CPU)")
+    ap.add_argument("--innerT-eval", type=int, default=0, dest="innerT_eval",
+                    help="inner iterations at eval time (0 = same as --innerT)")
     # secondary knobs
     ap.add_argument("--evalbs", type=int, default=256)
     ap.add_argument("--evaln", type=int, default=2000, help="val rows per interim eval (0 = all)")
@@ -386,6 +624,16 @@ def main(argv=None):
     if not a.tag:
         a.tag = f"cot_{a.mode}_s{a.seed}"
     dev = pick_device(a.device)
+    if not a.innerT_eval:
+        a.innerT_eval = a.innerT           # default: evaluate as trained
+    a.amp_active = amp_enabled(a, dev)     # False on CPU: --amp is a no-op there
+    if a.amp_active:
+        enable_tf32()
+    if a.amp:
+        print(f"amp requested (bf16 autocast + TF32): active {a.amp_active} "
+              f"on device {dev}", flush=True)
+    if a.innerT_eval != a.innerT:
+        print(f"innerT train {a.innerT} eval {a.innerT_eval}", flush=True)
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
     print("metric_defs " + json.dumps(METRIC_DEFS, sort_keys=True), flush=True)
@@ -415,6 +663,25 @@ def main(argv=None):
     nparams = sum(p.numel() for p in model.parameters())
     print(f"mode {a.mode} params {nparams}", flush=True)
     opt = torch.optim.Adam(model.parameters(), a.lr)
+
+    if a.pretrained:
+        pk = torch.load(a.pretrained, map_location=dev, weights_only=False)
+        psd = pk.get("model", pk)
+        pargs = pk.get("args") or {}
+        keys = ("d", "heads", "innerT", "mode", "tag", "data_dir")
+        summary = json.dumps({k: pargs.get(k) for k in keys}, sort_keys=True)
+        try:
+            model.load_state_dict(psd)
+        except RuntimeError as e:
+            raise SystemExit(
+                f"--pretrained {a.pretrained}: weights do not fit this model "
+                f"(d {a.d} heads {a.heads} ncell {ds.ncell}); source args {summary}: {e}")
+        print(f"pretrained {a.pretrained} (WEIGHTS ONLY: no optimizer state, start "
+              f"step 0, no best_state seeding) source step {pk.get('step')} "
+              f"best_val {pk.get('best_val')} args {summary}", flush=True)
+        if a.ckpt:
+            print(f"WARNING: --ckpt {a.ckpt} is also given and RESUMES on top of "
+                  f"--pretrained; the pretrained weights are overwritten", flush=True)
 
     out_dir = a.out_dir or os.path.join(DELPI_ROOT, "data", "ckpt", a.tag)
     os.makedirs(out_dir, exist_ok=True)
@@ -456,8 +723,17 @@ def main(argv=None):
         print(f"loaded {a.ckpt} step {ck_step} best_val {best_val} "
               f"(start_step {start_step})", flush=True)
 
+    curr = None
+    if a.curriculum == "dstar":
+        curr = DstarCurriculum(tr.sp.d_star, a.steps, dev)
+        print("curriculum " + json.dumps(curr.info(), sort_keys=True), flush=True)
+        if curr.excluded:
+            print(f"WARNING: {curr.excluded} train rows have d_star > "
+                  f"{curr.caps[-1]} and are never sampled", flush=True)
+
     t0 = time.time()
     step_sec = 0.0
+    cur_stage = -1
     logevery = max(1, a.steps // 20)
     val_hist = []
     if not a.eval_only:
@@ -465,8 +741,17 @@ def main(argv=None):
         for step in range(start_step, a.steps):
             for gp in opt.param_groups:
                 gp["lr"] = a.lr * min(1.0, (step + 1) / max(1, a.warmup))
+            if curr is not None:
+                si = curr.stage(step)
+                if si != cur_stage:
+                    cur_stage = si
+                    upto = (int(curr.bounds[si]) if si < len(curr.bounds) else a.steps)
+                    print(f"curriculum stage {si} at step {step}: d_star <= "
+                          f"{curr.caps[si]}, pool {curr.sizes[si]} of {len(tr)} train "
+                          f"rows, until step {min(upto, a.steps)}", flush=True)
             ts = time.time()
-            b = torch.randint(0, len(tr), (a.bs,), device=dev)
+            b = (curr.batch(a.bs, step, dev) if curr is not None
+                 else torch.randint(0, len(tr), (a.bs,), device=dev))
             loss = batch_loss(model, tr, b, a)
             opt.zero_grad()
             loss.backward()
@@ -557,6 +842,11 @@ def main(argv=None):
         "sec_per_step": round(step_sec / nsteps_run, 4) if nsteps_run else None,
         "best_val_exact6": best_val,
         "best_state_from": best_state_src,
+        "pretrained_from": a.pretrained,
+        "curriculum": curr.info() if curr is not None else None,
+        "amp_active": bool(a.amp_active),
+        "innerT_train": a.innerT,
+        "innerT_eval": a.innerT_eval,
         "val_history": val_hist,
         "metric_defs": METRIC_DEFS,
         "baselines": baselines,
