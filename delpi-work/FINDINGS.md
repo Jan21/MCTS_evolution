@@ -46,3 +46,26 @@ Smoke sets: `datagen delpi-simple --seed 0 --split train=0-49,val=50-54,test=55-
   (`train/data.py::plan_check`): true plans 480/480 valid and optimal on
   both tiers; random (S, B) 0/480; B shifted one cell along the ray with S
   adjusted: 0 optimal (4 valid on multi). Cost 0.1-0.4 ms per instance.
+
+## 2. Full datasets generated and verified (2026-09-07, job 4995915)
+
+Command: `sbatch delpi-work/jobs/gen.slurm` (qgpu_exp, 1 GPU = 16 cores,
+elapsed 4:34 = 0.01 node-hours; log `runs/delpi/delpi_gen-4995915.out`).
+`datagen delpi-simple --seed 0 --n 16 --walls 48 --split
+train=0-17999,val=18000-18999,test=19000-19999 --per-board 8 --tier <tier>
+--threads 16`; engine commit 34110b5bdc3d.
+Files: `data/<tier>/{boards,instances}.jsonl` + `manifest.json` (gitignored,
+regenerable byte-for-byte from the seed), `results/verify_<tier>.json`,
+`results/stats_<tier>.{json,md}`, `results/render_<tier>.{txt,png}`.
+
+| tier | boards (train/val/test) | instances | candidates scanned | accepted | gen time | verifier |
+|---|---|---|---|---|---|---|
+| simple | 20000 (18000/1000/1000) | 160000 (144000/8000/8000) | 720075220 | 21046711 | 48 s | 160000 checked, 0 problems |
+| multi | 20000 (18000/1000/1000) | 160000 (144000/8000/8000) | 6344475818 | 814494952 | 179 s | 160000 checked, 0 problems |
+
+Every board yielded its 8 instances (8 distinct targets per board).
+- simple: d* = 3 everywhere; dependent direction shares 0.251/0.250/0.250/0.250;
+  support cell on the border row/column 36.1%; n_optimal_paths = 1 for all.
+- multi: d* histogram 4: 35773, 5: 52147, 6: 43790, 7: 23672, 8: 4618; helper slides 1: 69401, 2: 53098, 3: 37501; mover wall-slides
+  before B 0: 27652, 1: 68078, 2: 64270; after B 1: 95503, 2: 64497; support on the border 55.7%;
+  n_optimal_paths (interleavings of the same legs) 1: 61021, 2: 32676, 3: 35220, 4: 10766, 5: 1605, 6: 11613, 7: 88, 8: 544, 9: 713, 10: 4423, 11: 40, 12: 394, 13: 19, 14: 92, 15: 208, 16: 381, 17: 1, 18: 4, 19: 1, 20: 151, 21: 2, 22: 3, 24: 15, 26: 3, 28: 3, 30: 7, 32: 1, 34: 2, 40: 2, 43: 1, 46: 1.
