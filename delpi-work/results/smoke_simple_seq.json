@@ -1,0 +1,192 @@
+{
+  "args": {
+    "bs": 128,
+    "ckpt": null,
+    "d": 128,
+    "data_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/simple",
+    "device": "auto",
+    "eval_only": false,
+    "evalbs": 256,
+    "evalevery": 500,
+    "evaln": 2000,
+    "gradclip": 1.0,
+    "heads": 4,
+    "innerT": 4,
+    "lr": 0.001,
+    "max_train": 0,
+    "mode": "seq",
+    "no_selftest": false,
+    "no_validate": false,
+    "out_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/smoke_simple_seq",
+    "physics_impl": "fast",
+    "physn": 500,
+    "physn_final": 4000,
+    "results_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/results",
+    "seed": 0,
+    "steps": 2000,
+    "tag": "smoke_simple_seq",
+    "testn": 0,
+    "warmup": 1000
+  },
+  "best_val_exact6": 0.864,
+  "ckpt_best": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/smoke_simple_seq/best.pt",
+  "ckpt_final": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/smoke_simple_seq/final.pt",
+  "data": {
+    "dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/simple",
+    "manifest": true,
+    "n": 16,
+    "splits": {
+      "test": {
+        "boards": 1000,
+        "instances": 8000
+      },
+      "train": {
+        "boards": 18000,
+        "instances": 144000
+      },
+      "val": {
+        "boards": 1000,
+        "instances": 8000
+      }
+    }
+  },
+  "device": "cuda",
+  "git_commit": "45130469e01f89ed6fc839078d15a8946181a29f",
+  "mode": "seq",
+  "params": 301056,
+  "sec_per_step": 0.4381,
+  "selftest": {
+    "physics_slides": 14336,
+    "wall_ids_boards": 3
+  },
+  "step_sec": 876.1,
+  "steps_run": 2000,
+  "tag": "smoke_simple_seq",
+  "test": {
+    "acc_B": 0.9495,
+    "acc_S": 0.8658,
+    "acc_tok": [
+      0.9994,
+      1.0,
+      1.0,
+      0.8658,
+      0.9994,
+      0.9495
+    ],
+    "acc_tok_tf": [
+      0.9994,
+      1.0,
+      1.0,
+      0.866,
+      1.0,
+      0.9902
+    ],
+    "exact6": 0.8595,
+    "exact6_tf": 0.8595,
+    "n": 8000,
+    "optimal": 0.8538,
+    "phys_n": 4000,
+    "valid": 0.8592
+  },
+  "test_final_weights": {
+    "acc_B": 0.9495,
+    "acc_S": 0.8658,
+    "acc_tok": [
+      0.9994,
+      1.0,
+      1.0,
+      0.8658,
+      0.9994,
+      0.9495
+    ],
+    "acc_tok_tf": [
+      0.9994,
+      1.0,
+      1.0,
+      0.866,
+      1.0,
+      0.9902
+    ],
+    "exact6": 0.8595,
+    "exact6_tf": 0.8595,
+    "n": 8000,
+    "optimal": 0.8538,
+    "phys_n": 4000,
+    "valid": 0.8592
+  },
+  "train_sec": 882.8,
+  "val_history": [
+    {
+      "acc_B": 0.027,
+      "acc_S": 0.0175,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.0175,
+        1.0,
+        0.027
+      ],
+      "exact6": 0.0,
+      "n": 2000,
+      "optimal": 0.0,
+      "phys_n": 500,
+      "step": 500,
+      "valid": 0.0
+    },
+    {
+      "acc_B": 0.3815,
+      "acc_S": 0.318,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.318,
+        1.0,
+        0.3815
+      ],
+      "exact6": 0.2885,
+      "n": 2000,
+      "optimal": 0.274,
+      "phys_n": 500,
+      "step": 1000,
+      "valid": 0.284
+    },
+    {
+      "acc_B": 0.8065,
+      "acc_S": 0.691,
+      "acc_tok": [
+        1.0,
+        0.9995,
+        0.999,
+        0.691,
+        1.0,
+        0.8065
+      ],
+      "exact6": 0.671,
+      "n": 2000,
+      "optimal": 0.676,
+      "phys_n": 500,
+      "step": 1500,
+      "valid": 0.682
+    },
+    {
+      "acc_B": 0.951,
+      "acc_S": 0.8695,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.8695,
+        1.0,
+        0.951
+      ],
+      "exact6": 0.864,
+      "n": 2000,
+      "optimal": 0.864,
+      "phys_n": 500,
+      "step": 2000,
+      "valid": 0.866
+    }
+  ]
+}

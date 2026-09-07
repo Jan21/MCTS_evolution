@@ -69,3 +69,31 @@ Every board yielded its 8 instances (8 distinct targets per board).
 - multi: d* histogram 4: 35773, 5: 52147, 6: 43790, 7: 23672, 8: 4618; helper slides 1: 69401, 2: 53098, 3: 37501; mover wall-slides
   before B 0: 27652, 1: 68078, 2: 64270; after B 1: 95503, 2: 64497; support on the border 55.7%;
   n_optimal_paths (interleavings of the same legs) 1: 61021, 2: 32676, 3: 35220, 4: 10766, 5: 1605, 6: 11613, 7: 88, 8: 544, 9: 713, 10: 4423, 11: 40, 12: 394, 13: 19, 14: 92, 15: 208, 16: 381, 17: 1, 18: 4, 19: 1, 20: 151, 21: 2, 22: 3, 24: 15, 26: 3, 28: 3, 30: 7, 32: 1, 34: 2, 40: 2, 43: 1, 46: 1.
+
+## 3. Training smoke on the simple tier (2026-09-07, job 4995916)
+
+`sbatch delpi-work/jobs/train_smoke.slurm` (qgpu_exp, A100-40GB, elapsed
+15:35 = 0.03 node-hours; log `runs/delpi/delpi_train_smoke-4995916.out`;
+result `results/smoke_simple_seq.json`). `train/cot_rr.py --mode seq --d 128
+--heads 4 --innerT 4 --bs 128 --lr 1e-3 --warmup 1000 --steps 2000
+--evalevery 500`, 301056 parameters, 0.4381 s/step
+(so 40k steps = 4.9 h).
+
+Validation (2000 held-out-board instances, free-run) by step:
+
+| step | acc S | acc B | exact-6 | plan valid | plan optimal |
+|---|---|---|---|---|---|
+| 500 | 0.018 | 0.027 | 0.000 | 0.000 | 0.000 |
+| 1000 | 0.318 | 0.382 | 0.288 | 0.284 | 0.274 |
+| 1500 | 0.691 | 0.806 | 0.671 | 0.682 | 0.676 |
+| 2000 | 0.870 | 0.951 | 0.864 | 0.866 | 0.864 |
+
+Test (8000 instances on 1000 unseen boards, weights at step 2000, free-run):
+per-token accuracy [0.9994, 1.0, 1.0, 0.8658, 0.9994, 0.9495], acc S 0.8658, acc B 0.9495,
+exact-6 0.8595; teacher-forced per-token [0.9994, 1.0, 1.0, 0.866, 1.0, 0.9902]; physics
+replay of the predicted (S, B) plan on 4000 instances: valid
+0.8592, optimal 0.8538. Reading: the four copy tokens are
+learned within 500 steps; S (the helper's parking cell) is the hard token,
+B follows from S (99% given the true S under teacher forcing, 95% free-run);
+the curve had not flattened at 2000 steps. Full 40k-step runs submitted
+(seq and par decoding), see entry 4.
