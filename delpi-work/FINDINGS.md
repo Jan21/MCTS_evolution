@@ -225,3 +225,51 @@ curriculum on the multi tier (start at four-move instances, then 5..8) with
 more inner iterations for the S token; longer budgets (the curve is still
 rising); more boards rather than more instances per board; and the
 `--min-blind-candidates 2` tier so the simple tier also requires the helper.
+
+## 7. What the model sees and emits; why the multi tier fails; the campaign (2026-09-07 evening)
+
+**Visualization** (`train/visualize.py`, outputs `results/viz/<run>/`: one PNG
+and text file per instance, `index.html`, `summary.txt`; local files). Per
+instance: the model input (walls from the 16 wall-config ids, the three marks),
+then one panel per CoT step with the fed prefix, the softmax over the 256
+cells, predicted vs true cell, p(true) and its rank, then the true moves and
+the predicted (S, B) plan replayed. Free-run argmaxes are cross-checked against
+`cot_rr.predict` and the drawn replay against `data.plan_check` on every row.
+Rendered: 4 simple-tier and 6 multi-tier test instances (half correct, half
+wrong). What the failures look like: the four copy tokens are always p = 1.0;
+on wrong multi rows the S-step mass is spread along rows/columns through the
+two robots and lands on a few confidently wrong cells (top-1 0.48 vs 0.70 on
+correct rows, entropy 1.97 vs 1.08 nats over 300 rows), often on cells the
+helper cannot even reach; once S is wrong, B follows S deterministically and
+the plan is unplayable. Simple-tier failures are binary side errors (the
+parking cell on the wrong side of the target, p = 0.97 vs 0.03).
+
+**Error analysis** (`analysis/multi_errors.md` + `.json`, script
+`analysis/multi_error_analysis.py`; multi_seq_s0 on a 2,000-row stride sample
+of the test split, free-run; sample exact-6 0.2830 vs 0.2985 on the full split,
+a composition effect). Everything reduces to the S token: B is right 92.5%
+given a correct S and 4.8% given a wrong one; exact-6 and physics-optimal
+coincide row for row. Exact-6 by d*: 4: 0.459, 5: 0.335, 6: 0.164, 7: 0.162,
+8: 0.043. Holding d* fixed, a two-slide leg after the bottleneck costs
+0.24 (e.g. d* = 5: post = 1 0.429 vs post = 2 0.151), helper path length
++0.085, near-ambiguity +0.040, and border support cells are easier (+0.086).
+The true S is in the model's top 5 on 40% of error rows only; median miss 7
+cells; 45% of wrong S cells are not helper-reachable (8.6% base rate) although
+91% are wall nodes and 99% carry a geometrically consistent B. Horizontal
+dependent slides beat vertical ones by 0.085 at fixed d* (a row-major cell-id
+effect worth a follow-up). Evaluating the trained model with 8 inner
+iterations instead of 4 drops it to 0.14: iteration depth must be trained.
+
+**Campaign** (levers ranked by the analysis; trainer flags added:
+`--curriculum dstar`, `--amp`, `--pretrained`, `--innerT-eval`, per-d*
+breakdowns and top-5/rank metrics; `jobs/train_long.slurm` 12 h):
+
+| job | tag | change vs multi_seq_s0 | projected |
+|---|---|---|---|
+| 5004394 | multi_amp_T8_smoke | qgpu_exp check of `--amp --innerT 8`, 1500 steps | 0.1 nh |
+| 5004395 | multi_seq_curr | d*-curriculum (caps 4/5/6/8 over 15/20/25/40% of steps) | 5 h, 0.6 nh |
+| 5004396 | multi_seq_pre_simple | weights initialised from simple_seq_s0 | 5 h, 0.6 nh |
+| 5004397 | multi_seq_T8 | 8 inner iterations | ~10 h, 1.25 nh |
+| 5004398 | multi_seq_T8_curr | 8 inner iterations + d*-curriculum | ~10 h, 1.25 nh |
+
+Results in entry 8.
