@@ -1,0 +1,35 @@
+{
+  "data_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/multi",
+  "tier": "multi",
+  "caps": {
+    "helper_max": 3,
+    "pre_max": 2,
+    "post_min": 1,
+    "post_max": 2,
+    "dmin": 4,
+    "dmax": 8
+  },
+  "split": "test",
+  "train_split": "train",
+  "n_rows_in_split": 8000,
+  "n_rows_evaluated": 8000,
+  "limit": null,
+  "helper_blind": {
+    "applicable": false,
+    "reason": "SPEC \u00a73b: only defined for tiers with pre_max == 0; tier 'multi' has pre_max 2"
+  },
+  "train_lookup": {
+    "n_evaluated": 8000,
+    "n_train_rows": 144000,
+    "n_distinct_keys": 142793,
+    "coverage": 0.0135,
+    "n_covered": 108,
+    "exact6_on_covered": 0.0,
+    "exact6_overall": 0.0
+  },
+  "definitions": {
+    "helper_blind": "SPEC \u00a73b: predict (S, B) as the unique (B',S') pair for which the mover alone, with a static blocker on S', reaches T in two slides (causal robot stop on B', then a wall slide to T); ties broken on the lowest S cell id; p2 never read.",
+    "train_lookup": "most common cot per (robots, target) key over the train split (ties: lexicographically smallest cot); coverage = share of evaluated rows whose key occurs in train; exact6 = all six cot tokens equal."
+  },
+  "wall_clock_s": 1.71
+}

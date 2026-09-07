@@ -10,7 +10,7 @@
     "dmax": 3,
     "max_depth": 3
   },
-  "caps_source": "manifest+tier_preset(simple) for helper_max,pre_max,post_min,post_max,dmin,dmax",
+  "caps_source": "tier_preset(simple)",
   "n": 16,
   "walls_expected": 48,
   "per_board": 8,
@@ -20,17 +20,27 @@
     "val": 1000,
     "test": 1000
   },
+  "manifest_boards_total": 20000,
   "n_instances_total": 160000,
+  "manifest_instances_total": 160000,
   "n_instances_checked": 160000,
+  "n_alt_subgoals_checked": 160000,
+  "alt_sample": "all",
+  "alt_exclude_b_eq_target": false,
   "instances_per_split": {
+    "test": 8000,
     "train": 144000,
-    "val": 8000,
-    "test": 8000
+    "val": 8000
   },
   "instances_per_board_mean": 8.0,
   "instances_per_board_max": 8,
+  "dedup_enabled": true,
+  "manifest_dedup_dropped": 38903,
+  "manifest_boards_below_per_board": 0,
+  "duplicate_mark_key_groups": 0,
+  "duplicate_mark_key_instances": 0,
   "n_problems": 0,
   "mismatches": {},
   "ok": true,
-  "wall_clock_s": 13.19
+  "wall_clock_s": 227.07
 }

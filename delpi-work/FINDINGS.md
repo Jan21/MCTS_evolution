@@ -146,3 +146,26 @@ and `blind_candidates` (subgoals a helper-blind solver would consider; 1 on
 Every training result now carries the two baselines and a breakdown of the
 test metrics by these statistics. Generation cost rose ~3.5x per board
 (the dedup pool scans four times more targets); still minutes.
+
+## 5. v1.1 datasets regenerated and verified (2026-09-07, job 4997807)
+
+`sbatch delpi-work/jobs/gen.slurm` (qgpu_exp, elapsed 21:57 = 0.05 node-hours;
+log `runs/delpi/delpi_gen-4997807.out`; engine commit ff13f58a9b77; same
+seed/split/per-board as entry 2, dedup on). The v1 sets are kept as
+`data/{simple,multi}_v1` for comparison; the smoke of entry 3 trained on v1.
+
+| tier | gen time | pool entries de-duplicated | verifier (all fields incl. alt/blind) | helper-blind exact (S,B) | train-lookup coverage / exact-6 |
+|---|---|---|---|---|---|
+| simple | 135 s | 38903 | 160000 checked, 0 problems, 227 s | 0.9938 (unique candidate 0.9868) | 0.0041 / 0.0000 |
+| multi | 694 s | 450 | 160000 checked, 0 problems, 231 s | n/a | 0.0135 / 0.0000 |
+
+Files: `results/verify_<tier>.json`, `results/stats_<tier>.{json,md}`,
+`results/baselines_<tier>.json`, `results/render_<tier>.{txt,png}`.
+Every board still yields 8 instances (boards below per-board: simple
+0, multi 0).
+Clarity statistics over all 160000 instances - alt_subgoals_dplus1: simple
+{0: 110376, 1: 44546, 2: 4485, 3: 593}; multi {0: 89406, 1: 47662, 2: 16359, 3: 4800, 4: 1371, 5: 310, 6: 64, 7: 21, 8: 4, 9: 3}; blind_candidates (simple only): {1: 157835, 2: 2165}.
+The marks-lookup leak of entry 4 is closed (0.0% exact-6 on both tiers);
+the helper-blind property of the simple tier is unchanged by design.
+Training runs on these sets: jobs 4997808 (simple, seq), 4997809 (simple,
+par), 4997810 (multi, seq); results in entry 6.
