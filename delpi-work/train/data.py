@@ -270,59 +270,77 @@ def selftest_physics(boards: Sequence[dict], nboards: int = 2, nblockers: int = 
 
 
 def plan_check(phys: FastPhysics, p1: int, p2: int, T: int, S: int, B: int,
-               d_star: Optional[int] = None) -> dict:
-    """Replay a predicted (S, B) subgoal plan.
+               d_star: Optional[int] = None, slack: int = 2) -> dict:
+    """Replay a predicted (S, B) subgoal plan with a JOINT search.
 
-    Leg 1  helper p2 -> S by slides, mover frozen at p1.
-    Leg 2  mover p1 -> B with the helper frozen at S, the arriving slide
-           stopped by the helper (the cell beyond B in the slide direction
-           is S).
-    Leg 3  mover B -> T by slides with the helper still at S.
+    The plan says: the helper ends up parked on S, the mover's slide in the
+    direction d with beyond(B, d) == S stops on B, and the mover then reaches
+    T from B by wall slides while the helper stays on S.  Multi-slide legs may
+    interleave (the mover may have to move before the helper can park, or the
+    helper may have to wait), so the approach is searched over JOINT states
+    (mover, helper) with both robots moving; the search stops at the first
+    move that brings the mover onto B in direction d with the helper on S.
 
-    Returns {valid, optimal, slides, legs}; `optimal` is slides == d_star.
+    valid   = such an approach exists within (d_star - leg3 + slack) moves
+              (or within 12 moves when d_star is unknown) and leg 3 exists;
+    optimal = total slides == d_star;
+    slides  = joint approach moves (incl. the dependent slide) + leg 3.
+    legs    = [None, approach, leg3]  (the helper/mover split is not tracked).
     """
     out = {"valid": False, "optimal": False, "slides": None,
            "legs": [None, None, None]}
     if not (0 <= S < phys.ncell and 0 <= B < phys.ncell):
         return out
-    # S is one step beyond B, the mover parks on p1 during leg 1 and must end
-    # on T during leg 3, so none of these coincidences can be replayed.
-    if S == B or S == p1 or S == T:
+    if S == B or S == T:
+        return out
+    dirs = [d for d in range(4) if phys.beyond(B, d) == S]
+    if not dirs:
+        return out
+    d = dirs[0]
+
+    # leg 3 first: mover B -> T by wall slides with the helper parked on S.
+    leg3 = phys.reach(B, S)[T] if B != T else 0
+    if leg3 < 0:
         return out
 
-    # leg 1: helper to S (mover parked at p1)
-    d1 = phys.reach(p2, p1)
-    h = d1[S]
-    if h < 0:
+    cap = (int(d_star) - leg3 + slack) if d_star is not None else 12
+    if cap < 1:
         return out
-    out["legs"][0] = h
-
-    # leg 2: mover to B, last slide stopped by the helper at S
-    dm = phys.reach(p1, S)
-    best = -1
-    for u in range(phys.ncell):
-        du = dm[u]
-        if du < 0:
-            continue
-        if best >= 0 and du + 1 >= best:
-            continue
-        for d in range(4):
-            t = phys.slide(u, d, S)
-            if t != u and t == B and phys.beyond(B, d) == S:
-                best = du + 1
+    start = (p1, p2)
+    seen = {start}
+    frontier = [start]
+    depth = 0
+    found = -1
+    while frontier and found < 0 and depth < cap:
+        nxt = []
+        for (m, h) in frontier:
+            for dd in range(4):
+                t = phys.slide(m, dd, h)
+                if t == m:
+                    continue
+                if t == B and dd == d and h == S:
+                    found = depth + 1
+                    break
+                s2 = (t, h)
+                if s2 not in seen:
+                    seen.add(s2)
+                    nxt.append(s2)
+            if found >= 0:
                 break
-    if best < 0:
+            for dd in range(4):
+                t = phys.slide(h, dd, m)
+                if t == h:
+                    continue
+                s2 = (m, t)
+                if s2 not in seen:
+                    seen.add(s2)
+                    nxt.append(s2)
+        frontier = nxt
+        depth += 1
+    if found < 0:
         return out
-    out["legs"][1] = best
-
-    # leg 3: mover B -> T, helper still at S
-    d3 = phys.reach(B, S)
-    p = d3[T]
-    if p < 0:
-        return out
-    out["legs"][2] = p
-
-    total = h + best + p
+    total = found + leg3
+    out["legs"] = [None, found, leg3]
     out["valid"] = True
     out["slides"] = total
     out["optimal"] = bool(d_star is not None and total == int(d_star))

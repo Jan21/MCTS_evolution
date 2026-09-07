@@ -125,9 +125,12 @@ handful of ASCII/PNG renderings to eyeball. Results go to `results/` and
 - Metrics on held-out boards: per-token accuracy, accuracy of S and of B
   separately (the four other tokens are copies of input marks and will
   dominate any average), exact-6 rate under free-run, and a **physics
-  check** of the predicted plan: H reaches the predicted S, M's slide stops at
-  the predicted B because of H, M reaches T from B; "valid" if playable,
-  "optimal" if the replayed length equals d*.
+  check** of the predicted plan: a joint search over both robots' moves
+  for the first arrival of M on the predicted B with H parked on the
+  predicted S (legs may interleave), then M from B to T by wall slides;
+  "valid" if such a realization exists within d* + 2 moves, "optimal" if
+  its length equals d*. (A leg-by-leg replay was tried first and fails on
+  21% of true multi-tier plans; see FINDINGS 1.)
 - Defaults from delpi-lab's proven regime: d=128, heads 4, innerT 4,
   bs 128, Adam 1e-3, warmup 1000, grad clip 1, 40k steps, eval every 2k.
 - Compute: one A100, projected 2-4 h per run (0.25-0.5 node-hours);
