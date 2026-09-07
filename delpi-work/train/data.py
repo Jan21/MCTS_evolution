@@ -208,8 +208,14 @@ class FastPhysics:
         return None
 
     # -- searches ----------------------------------------------------------
-    def reach(self, src: int, blocker: Optional[int] = None) -> List[int]:
-        """Slide-BFS distances from `src` (list of ncell ints, -1 unreachable)."""
+    def reach(self, src: int, blocker: Optional[int] = None,
+              wall_only: bool = False) -> List[int]:
+        """Slide-BFS distances from `src` (list of ncell ints, -1 unreachable).
+
+        `wall_only=True` admits only slides whose stop is a wall/border stop
+        even with `blocker` present (a slide the blocker cuts short is not an
+        edge) -- the "wall-slide leg" of SPEC §9.
+        """
         dist = [-1] * self.ncell
         dist[src] = 0
         frontier = [src]
@@ -219,7 +225,11 @@ class FastPhysics:
                 dc = dist[c] + 1
                 for d in range(4):
                     t = self.slide(c, d, blocker)
-                    if t != c and dist[t] < 0:
+                    if t == c:
+                        continue
+                    if wall_only and blocker is not None and t != self.slide(c, d, None):
+                        continue
+                    if dist[t] < 0:
                         dist[t] = dc
                         nxt.append(t)
             frontier = nxt
@@ -279,10 +289,15 @@ def plan_check(phys: FastPhysics, p1: int, p2: int, T: int, S: int, B: int,
     interleave (the mover may have to move before the helper can park, or the
     helper may have to wait), so the approach is searched over JOINT states
     (mover, helper) with both robots moving; the search stops at the first
-    move that brings the mover onto B in direction d with the helper on S.
+    move that brings the mover onto B in direction d with the helper on S AND
+    that arrival is CAUSAL in the sense of SPEC §3: the walls-only slide from
+    the mover's cell in direction d must go strictly further than B (otherwise
+    the stop is a wall stop and the helper was not needed).
 
     valid   = such an approach exists within (d_star - leg3 + slack) moves
               (or within 12 moves when d_star is unknown) and leg 3 exists;
+              this is the SPEC §9 `valid` ("playable at most two moves above
+              optimal"), not unbounded playability;
     optimal = total slides == d_star;
     slides  = joint approach moves (incl. the dependent slide) + leg 3.
     legs    = [None, approach, leg3]  (the helper/mover split is not tracked).
@@ -299,7 +314,7 @@ def plan_check(phys: FastPhysics, p1: int, p2: int, T: int, S: int, B: int,
     d = dirs[0]
 
     # leg 3 first: mover B -> T by wall slides with the helper parked on S.
-    leg3 = phys.reach(B, S)[T] if B != T else 0
+    leg3 = phys.reach(B, S, wall_only=True)[T] if B != T else 0
     if leg3 < 0:
         return out
 
@@ -318,7 +333,11 @@ def plan_check(phys: FastPhysics, p1: int, p2: int, T: int, S: int, B: int,
                 t = phys.slide(m, dd, h)
                 if t == m:
                     continue
-                if t == B and dd == d and h == S:
+                # SPEC 3: the dependent arrival must be CAUSAL -- the
+                # walls-only slide (phys.slide(..., None) == the precomputed
+                # per-direction stop table) has to go further than B.
+                if (t == B and dd == d and h == S
+                        and phys.slide(m, dd, None) != B):
                     found = depth + 1
                     break
                 s2 = (t, h)
@@ -347,6 +366,117 @@ def plan_check(phys: FastPhysics, p1: int, p2: int, T: int, S: int, B: int,
     return out
 
 
+# ----------------------------------------------------------------- baselines
+
+
+def blind_geometric_candidates(phys: FastPhysics, p1: int, T: int
+                               ) -> List[Tuple[int, int]]:
+    """SPEC §3b: the (S', B') pairs a HELPER-BLIND solver would consider.
+
+    For every candidate support cell `S'` not in {p1, T}: slide the mover from
+    `p1` in each direction with a static blocker on `S'`; the stop `B'` must be
+    CAUSED by that blocker (`S' == B' + step(d)` and the walls-only slide from
+    `p1` goes further) and `B' != T`; then the mover must reach `T` from `B'`
+    in one further slide that is a WALL stop (the blocker stays on `S'` but
+    must not be what stops the mover).  Returned sorted by (S', B').
+    """
+    out: List[Tuple[int, int]] = []
+    for S in range(phys.ncell):
+        if S == p1 or S == T:
+            continue
+        for d in range(4):
+            B = phys.slide(p1, d, S)
+            if B == p1 or B == T:
+                continue
+            if phys.beyond(B, d) != S:
+                continue                       # not adjacent-in-direction
+            if phys.slide(p1, d, None) == B:
+                continue                       # wall stop: not causal
+            for d2 in range(4):
+                if phys.slide(B, d2, None) == T and phys.slide(B, d2, S) == T:
+                    out.append((S, B))
+                    break
+    out.sort()
+    return out
+
+
+def blind_geometric_plan(phys: FastPhysics, p1: int, T: int
+                         ) -> Tuple[Optional[int], Optional[int], int]:
+    """(S, B, n_candidates) of the helper-blind baseline; ties -> lowest S'."""
+    cands = blind_geometric_candidates(phys, p1, T)
+    if not cands:
+        return None, None, 0
+    return cands[0][0], cands[0][1], len(cands)
+
+
+def eval_blind_baseline(sp: "Split", rows: Optional[np.ndarray] = None) -> dict:
+    """Helper-blind geometric baseline (SPEC §3b/§9) on the given rows."""
+    if rows is None:
+        rows = np.arange(len(sp))
+    nS = nB = nboth = ncov = nuniq = 0
+    for r in rows:
+        r = int(r)
+        p1, _p2, T = (int(v) for v in sp.marks[r])
+        S, B, k = blind_geometric_plan(sp.phys(int(sp.board_of[r])), p1, T)
+        ncov += int(k > 0)
+        nuniq += int(k == 1)
+        tS, tB = int(sp.cot[r, 3]), int(sp.cot[r, 5])
+        okS, okB = (S == tS), (B == tB)
+        nS += int(okS)
+        nB += int(okB)
+        nboth += int(okS and okB)
+    n = max(1, len(rows))
+    return {"n": int(len(rows)), "coverage": round(ncov / n, 4),
+            "unique": round(nuniq / n, 4), "acc_S": round(nS / n, 4),
+            "acc_B": round(nB / n, 4), "exact": round(nboth / n, 4)}
+
+
+def train_lookup_table(train_sp: "Split") -> Dict[Tuple[int, int, int], np.ndarray]:
+    """(p1, p2, T) -> the most common `cot` of the TRAIN split for that key.
+
+    Count ties are broken by first appearance in `instances.jsonl` order
+    (`collections.Counter.most_common` is insertion-stable), so the table is
+    deterministic for a given data directory.
+    """
+    from collections import Counter
+    ctr: Dict[Tuple[int, int, int], Counter] = {}
+    m, c = train_sp.marks, train_sp.cot
+    for i in range(len(train_sp)):
+        key = (int(m[i, 0]), int(m[i, 1]), int(m[i, 2]))
+        ctr.setdefault(key, Counter())[tuple(int(v) for v in c[i])] += 1
+    return {k: np.asarray(v.most_common(1)[0][0], dtype=np.int64)
+            for k, v in ctr.items()}
+
+
+def eval_train_lookup_baseline(train_sp: "Split", sp: "Split",
+                               rows: Optional[np.ndarray] = None,
+                               table: Optional[dict] = None) -> dict:
+    """Train-lookup baseline (SPEC §9) on `sp`; a miss counts as wrong."""
+    if rows is None:
+        rows = np.arange(len(sp))
+    if table is None:
+        table = train_lookup_table(train_sp)
+    ncov = nS = nB = nboth = nex = 0
+    for r in rows:
+        r = int(r)
+        key = (int(sp.marks[r, 0]), int(sp.marks[r, 1]), int(sp.marks[r, 2]))
+        pred = table.get(key)
+        if pred is None:
+            continue
+        ncov += 1
+        tgt = sp.cot[r]
+        okS, okB = (int(pred[3]) == int(tgt[3])), (int(pred[5]) == int(tgt[5]))
+        nS += int(okS)
+        nB += int(okB)
+        nboth += int(okS and okB)
+        nex += int(bool(np.array_equal(pred, tgt)))
+    n = max(1, len(rows))
+    return {"n": int(len(rows)), "train_keys": len(table),
+            "coverage": round(ncov / n, 4), "exact6": round(nex / n, 4),
+            "acc_S": round(nS / n, 4), "acc_B": round(nB / n, 4),
+            "exact": round(nboth / n, 4)}
+
+
 # ------------------------------------------------------------------ dataset
 
 
@@ -360,6 +490,11 @@ class Split:
     d_star: np.ndarray               # [N] int64
     boards: List[dict]               # raw board records, in `wall` order
     instances: List[dict]            # raw instance records, in row order
+    # SPEC 3b clarity statistics (v1.1, optional in the records).  None when
+    # the key is absent from every record of the split; otherwise [N] int64
+    # with -1 wherever the value was JSON null or the key was missing.
+    alt_subgoals: Optional[np.ndarray] = None
+    blind_candidates: Optional[np.ndarray] = None
     _phys: Dict[int, FastPhysics] = field(default_factory=dict)
     physics_cls: type = FastPhysics
 
@@ -387,6 +522,9 @@ class Split:
             name=self.name, wall=self.wall, board_of=self.board_of[idx],
             marks=self.marks[idx], cot=self.cot[idx], d_star=self.d_star[idx],
             boards=self.boards, instances=[self.instances[i] for i in idx],
+            alt_subgoals=None if self.alt_subgoals is None else self.alt_subgoals[idx],
+            blind_candidates=(None if self.blind_candidates is None
+                              else self.blind_candidates[idx]),
             _phys=self._phys, physics_cls=self.physics_cls,
         )
 
@@ -466,6 +604,10 @@ class DelpiData:
             marks = np.zeros((len(irecs), 3), np.int64)
             cot = np.zeros((len(irecs), 6), np.int64)
             dst = np.zeros(len(irecs), np.int64)
+            # SPEC 6 v1.1 optional fields; -1 encodes "null / missing".
+            alt = np.full(len(irecs), -1, np.int64)
+            blind = np.full(len(irecs), -1, np.int64)
+            has_alt = has_blind = False
             nn = self.n
             for i, r in enumerate(irecs):
                 env = int(r["env_id"])
@@ -477,9 +619,21 @@ class DelpiData:
                 marks[i] = (my * nn + mx, hy * nn + hx, ty * nn + tx)
                 cot[i] = r["cot"]
                 dst[i] = int(r["d_star"])
+                if "alt_subgoals_dplus1" in r:
+                    has_alt = True
+                    v = r["alt_subgoals_dplus1"]
+                    if v is not None:
+                        alt[i] = int(v)
+                if "blind_candidates" in r:
+                    has_blind = True
+                    v = r["blind_candidates"]
+                    if v is not None:
+                        blind[i] = int(v)
             self.splits[name] = Split(
                 name=name, wall=wall, board_of=bo, marks=marks, cot=cot,
                 d_star=dst, boards=brecs, instances=irecs,
+                alt_subgoals=alt if has_alt else None,
+                blind_candidates=blind if has_blind else None,
                 physics_cls=self.physics_cls,
             )
         if validate:
@@ -498,6 +652,15 @@ class DelpiData:
                 raise ValueError(f"{name}: cot id out of range")
             if not ((m >= 0).all() and (m < self.ncell).all()):
                 raise ValueError(f"{name}: mark id out of range")
+            # SPEC 1: p1, p2, T pairwise distinct (a collision would silently
+            # drop a mark in Model.grid's scatter).
+            dup = np.nonzero((m[:, 0] == m[:, 1]) | (m[:, 0] == m[:, 2]) |
+                             (m[:, 1] == m[:, 2]))[0]
+            if len(dup):
+                i = int(dup[0])
+                raise ValueError(
+                    f"{name}: p1/p2/T not pairwise distinct at row {i}: "
+                    f"marks(p1,p2,T)={m[i].tolist()}")
             bad = np.nonzero((c[:, 0] != m[:, 0]) | (c[:, 4] != m[:, 0]) |
                              (c[:, 1] != m[:, 2]) | (c[:, 2] != m[:, 1]))[0]
             if len(bad):

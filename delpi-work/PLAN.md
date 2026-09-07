@@ -128,9 +128,13 @@ handful of ASCII/PNG renderings to eyeball. Results go to `results/` and
   check** of the predicted plan: a joint search over both robots' moves
   for the first arrival of M on the predicted B with H parked on the
   predicted S (legs may interleave), then M from B to T by wall slides;
-  "valid" if such a realization exists within d* + 2 moves, "optimal" if
-  its length equals d*. (A leg-by-leg replay was tried first and fails on
-  21% of true multi-tier plans; see FINDINGS 1.)
+  "valid" if such a realization exists within d* + 2 moves (so "playable
+  at most two moves above optimal", not unbounded playability), "optimal"
+  if its length equals d*. Every results JSON carries these definitions
+  under `metric_defs`, plus two baselines (SPEC §9): a helper-blind
+  geometric solver and a train-set lookup keyed on the three marks. (A
+  leg-by-leg replay was tried first and fails on 21% of true multi-tier
+  plans; see FINDINGS 1.)
 - Defaults from delpi-lab's proven regime: d=128, heads 4, innerT 4,
   bs 128, Adam 1e-3, warmup 1000, grad clip 1, 40k steps, eval every 2k.
 - Compute: one A100, projected 2-4 h per run (0.25-0.5 node-hours);

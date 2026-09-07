@@ -70,6 +70,11 @@ for TIER in simple multi; do
   fi
   echo "== tier $TIER: trainer-side loader + physics selftest"
   python3 "$WORK/train/data.py" "$OUT"
+  echo "== tier $TIER: statistics, renders, baselines"
+  python3 "$WORK/pyref/stats_delpi.py" --data-dir "$OUT" --tag "$TIER" | tail -3
+  python3 "$WORK/pyref/render_delpi.py" --data-dir "$OUT" --tag "$TIER" -n 6 --seed 3 --png > /dev/null
+  python3 "$WORK/pyref/baselines.py" --data-dir "$OUT" --split test \
+      --json-out "$WORK/results/baselines_$TIER.json"
 done
 
 echo "end $(date -Is)"

@@ -1,4 +1,4 @@
-# SPEC — delpi_simple data contract and algorithms (v1, 2026-09-07)
+# SPEC — delpi_simple data contract and algorithms (v1.1, 2026-09-07)
 
 This file is the contract shared by three independent implementations:
 the Rust generator (`supervised_valuenet/rust_datagen`, subcommand
@@ -95,6 +95,30 @@ moves first, then lowest direction index. Always ends at a goal state.
 CoT (owner decision, plan order): `[id(p1), id(T), id(p2), id(S), id(p1),
 id(B)]`.
 
+## 3b. Clarity statistics (v1.1; always computed, filters opt-in)
+
+Two per-instance integers quantify how "clear" the accepted subgoal is
+beyond strict uniqueness at the optimum (review 2026-09-07):
+
+- `alt_subgoals_dplus1`: the number of distinct dependent pairs `(B', S')
+  != (B, S)` that occur as an `M_dep` edge `u -> v` on some joint path of
+  cost `<= d* + 1`, i.e. with `d_start(u) + 1 + d_goal(v) <= d* + 1`
+  (`d_start` from the forward BFS from `s0`, `d_goal` from the reverse BFS
+  for T, `u` not a goal state). 0 means no other subgoal is even one move
+  worse. Filter: `--max-alt-subgoals K` rejects instances with a larger
+  value (default: no filter).
+- `blind_candidates`: for tiers with `pre_max == 0` only (else JSON null):
+  the number of distinct pairs `(B', S')` with `B' != T` such that the
+  MOVER ALONE, with a static blocker on `S'` (`S'` not in {p1, T}),
+  solves the instance in exactly two slides — a first slide from `p1`
+  causally stopped by the blocker on `B'` (`S' = B' + step`), then a
+  wall slide from `B'` to `T`. This is the set of subgoals a solver that
+  ignores the helper's position would consider; 1 means the helper mark is
+  not needed to identify the subgoal (measured: 98.6% of the v1 simple
+  tier). Filter: `--min-blind-candidates K` (default 1 = no filter) makes
+  the helper's start informative; it errors out on tiers with
+  `pre_max > 0`.
+
 ## 4. Algorithms (Rust; the Python reference may be slower but must agree)
 
 Per board: build the joint transition table once — for each of the 65,280
@@ -114,6 +138,18 @@ run the acceptance test on each, and if any is accepted choose ONE
 uniformly (seeded) — so every kept instance of a board has a distinct
 target. Stop after `per_board` instances (or when the 256 targets are
 exhausted; then the board yields fewer, recorded in the manifest).
+**Global de-duplication (v1.1, default on, `--no-dedup-marks` disables):**
+the answer of a simple-tier instance is nearly board-independent, so the
+same `(robots, target, cot)` recurs on different boards and leaks across
+splits (measured: 27% of v1 simple test instances had an identical key in
+train). Each board therefore first collects a pool of up to `4 * per_board`
+accepted instances (distinct targets, in the target order above); then a
+single sequential pass in `env_id` order keeps, per board, the first
+`per_board` pool entries whose key `(robots, target, cot)` has not been
+kept before. The pass is sequential and deterministic, so output bytes do
+not depend on `--threads`. The manifest records `dedup_dropped` and the
+number of boards that ended below `per_board`.
+
 `--exhaustive` instead scans every target fully over the union of the
 active d-window and both tier windows (d* 3..8) and reports the number of
 candidates scanned and accepted per tier (statistics only; emits the same
@@ -128,11 +164,12 @@ candidates scanned and accepted per tier (statistics only; emits the same
     "bottleneck":[x,y],"support":[x,y],"dep_dir":1,"helper_slides":1,
     "mover_pre":0,"mover_post":1,"n_optimal_paths":1,
     "moves":[[1,2],[0,1],[0,3]],"cot":[82,135,157,146,82,130],
-    "split":"train"}`
+    "alt_subgoals_dplus1":0,"blind_candidates":1,"split":"train"}`
   (`moves` entries are `[slot, dir]`; `robots` in slot order.)
-- `manifest.json`: every CLI argument, the tier caps, engine git commit,
+- `manifest.json`: every CLI argument, the tier caps, engine git commit
+  (of the built source tree, `-dirty` suffix when the tree has changes),
   per-split board and instance counts, total candidates scanned / accepted,
-  wall-clock, threads. Written last. All files written atomically
+  `dedup_dropped`, `boards_below_per_board`, wall-clock, threads. Written last. All files written atomically
   (`.tmp` + rename). Output bytes must not depend on `--threads`.
 
 Splits by env_id ranges given as `--split train=0-17999,val=18000-18999,
@@ -144,9 +181,13 @@ test=19000-19999` (boards outside all ranges are not generated).
 datagen delpi-simple --out-dir DIR --seed 0 --n 16 --walls 48 \
     --split train=0-17999,val=18000-18999,test=19000-19999 \
     --per-board 8 --tier simple|multi [--helper-max --pre-max --post-min
-    --post-max --dmin --dmax override the tier] [--exhaustive] [--threads 16]
+    --post-max --dmin --dmax override the tier] [--max-alt-subgoals K]
+    [--min-blind-candidates K] [--no-dedup-marks] [--exhaustive] [--threads 16]
 ```
-Exit nonzero on any error; progress to stderr; `--quiet` silences it.
+Exit nonzero on any error, including impossible caps (empty d* window),
+`--walls` above the `2*n*(n-1)` placeable interior segments, `n < 2`, and
+`--min-blind-candidates > 1` on a tier with `pre_max > 0`; progress to
+stderr; `--quiet` silences it.
 
 ## 8. Model input contract (trainer)
 
@@ -155,3 +196,15 @@ computed from `wall_sets` so that both sides of a segment are marked and
 the border is marked. Marks: 0 none, 1 mover start, 2 helper start,
 3 target. Targets: the 6 `cot` ids. Held-out evaluation uses `split ==
 "test"` boards only; model selection uses `val`.
+
+## 9. Trainer metric definitions (v1.1)
+
+`valid`: the predicted (S, B) plan is realizable by a joint search over
+both robots' moves within `d* - leg3 + 2` moves before the causally
+dependent arrival of the mover on B (the walls-only slide must go further
+than B), followed by the mover's wall-slide leg from B to T with the
+helper parked on S — i.e. playable at most two moves above optimal.
+`optimal`: realizable with total length exactly `d*`. Every results JSON
+carries these definitions under `metric_defs`. Also reported on the test
+split: the helper-blind geometric baseline (SPEC §3b, argmin cell id on
+ties) and the train-lookup baseline keyed on `(robots, target)`.

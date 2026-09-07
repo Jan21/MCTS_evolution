@@ -18,7 +18,11 @@ against the position table / sqrt(d) -- exactly the delpi-lab recipe.
 
 Loss = mean cross-entropy over the six ids.  Metrics: per-token accuracy, acc_S
 (token 4), acc_B (token 6), exact-6 under free-run, plus a physics check that
-replays the predicted (S, B) plan with the reference slide physics.
+replays the predicted (S, B) plan with the reference slide physics.  Every
+reported rate is defined in `METRIC_DEFS` (SPEC §9), printed at startup and
+stored in the results JSON; the final test evaluation adds the two SPEC §9
+baselines and, when the data carries the SPEC §3b clarity fields, a breakdown
+by `alt_subgoals_dplus1` and `blind_candidates`.
 """
 from __future__ import annotations
 
@@ -40,6 +44,29 @@ import data as ddata  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DELPI_ROOT = os.path.dirname(HERE)
+
+# SPEC §9 -- the exact meaning of every reported rate.  Printed once at startup
+# and copied into every results JSON under "metric_defs".
+METRIC_DEFS = {
+    "valid": ("SPEC §9: the predicted (S, B) plan is realizable by a joint search "
+              "over both robots' moves within d* - leg3 + 2 moves before the "
+              "CAUSALLY dependent arrival of the mover on B (the walls-only slide "
+              "from the mover's cell must go further than B), followed by the "
+              "mover's slide leg from B to T with the helper parked on S -- i.e. "
+              "playable at most two moves above optimal, NOT unbounded "
+              "playability."),
+    "optimal": "SPEC §9: the same replay realizable with total length exactly d*.",
+    "exact6": "all six free-run predicted CoT ids [p1,T,p2,S,p1,B] equal the labels.",
+    "acc_S": "free-run CoT token 4 (the support S) equals the label.",
+    "acc_B": "free-run CoT token 6 (the bottleneck B) equals the label.",
+    "acc_tok": "per-position free-run token accuracy over the six CoT ids.",
+    "baselines.train_lookup": ("(p1, p2, T) -> most common cot of the train split; "
+                               "coverage = keyed rows found, exact6/acc_S/acc_B/exact "
+                               "count a miss as wrong."),
+    "baselines.blind_geometric": ("SPEC §3b helper-blind two-slide solver, ties broken "
+                                  "by lowest S'; coverage = rows with >=1 candidate, "
+                                  "unique = rows with exactly one."),
+}
 
 
 # ------------------------------------------------------------------- model
@@ -135,6 +162,14 @@ def atomic_json(path: str, obj) -> None:
     os.replace(tmp, path)
 
 
+def atomic_torch_save(obj, path: str) -> None:
+    """torch.save via `<path>.tmp` + os.replace (a kill mid-save keeps the old file)."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 class SplitTensors:
     """Device-resident tensors for one split plus the raw split for physics."""
 
@@ -184,32 +219,87 @@ def predict(model, st: SplitTensors, args, rows: np.ndarray, teacher_forced: boo
     return np.concatenate(outs, 0) if outs else np.zeros((0, model.ncot), np.int64)
 
 
+def stride_sel(nrows: int, nmax: int) -> np.ndarray:
+    """Evenly spread `nmax` indices over `nrows` (all of them when nmax <= 0)."""
+    if nmax and nmax < nrows:
+        return np.arange(0, nrows, max(1, nrows // nmax))[:nmax]
+    return np.arange(nrows)
+
+
 def physics_metrics(st: SplitTensors, rows: np.ndarray, pred: np.ndarray, nmax: int):
-    """Replay the predicted (S, B) plans; returns (n, valid_rate, optimal_rate)."""
-    if nmax and nmax < len(rows):
-        sel = np.arange(0, len(rows), max(1, len(rows) // nmax))[:nmax]
-    else:
-        sel = np.arange(len(rows))
-    valid = opt = 0
-    for k in sel:
+    """Replay the predicted (S, B) plans.
+
+    Returns (sel, valid_mask, opt_mask): `sel` indexes `rows` / `pred`, the two
+    boolean masks are per selected row (so callers can break the rates down).
+    """
+    sel = stride_sel(len(rows), nmax)
+    valid = np.zeros(len(sel), bool)
+    opt = np.zeros(len(sel), bool)
+    for j, k in enumerate(sel):
         r = int(rows[k])
         p1, p2, T = (int(v) for v in st.marks_np[r])
         S, B = int(pred[k, 3]), int(pred[k, 5])
         res = ddata.plan_check(st.sp.phys(int(st.board_of_np[r])), p1, p2, T, S, B,
                                int(st.d_star[r]))
-        valid += int(res["valid"])
-        opt += int(res["optimal"])
-    n = max(1, len(sel))
-    return len(sel), valid / n, opt / n
+        valid[j] = bool(res["valid"])
+        opt[j] = bool(res["optimal"])
+    return sel, valid, opt
 
 
-def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
-             with_tf: bool = False) -> dict:
-    model.eval()
+# SPEC §3b clarity fields -> (results key, Split attribute, groups) where each
+# group is (name, lo, hi) with hi None meaning "no upper bound".
+BREAKDOWN_FIELDS = (
+    ("alt_subgoals_dplus1", "alt_subgoals", (("eq0", 0, 0), ("gt0", 1, None))),
+    ("blind_candidates", "blind_candidates", (("eq1", 1, 1), ("gt1", 2, None))),
+)
+
+
+def clarity_breakdown(st: SplitTensors, rows: np.ndarray, hit: np.ndarray,
+                      sel: Optional[np.ndarray], vmask, omask) -> dict:
+    """exact6 / acc_S / valid / optimal split by the SPEC §3b clarity fields.
+
+    A field absent from the records (or null on every row, e.g.
+    `blind_candidates` on the multi tier) is skipped entirely.
+    """
+    out: dict = {}
+    for key, attr, groups in BREAKDOWN_FIELDS:
+        arr = getattr(st.sp, attr, None)
+        if arr is None:
+            continue
+        vals = np.asarray(arr)[rows]
+        if not bool((vals >= 0).any()):
+            continue
+        d = {}
+        for gname, lo, hi in groups:
+            mask = (vals >= lo) if hi is None else ((vals >= lo) & (vals <= hi))
+            g = {"n": int(mask.sum())}
+            if mask.any():
+                g["exact6"] = round(float(hit[mask].all(1).mean()), 4)
+                g["acc_S"] = round(float(hit[mask][:, 3].mean()), 4)
+            if sel is not None and len(sel):
+                sm = mask[sel]
+                g["phys_n"] = int(sm.sum())
+                if sm.any():
+                    g["valid"] = round(float(vmask[sm].mean()), 4)
+                    g["optimal"] = round(float(omask[sm].mean()), 4)
+            d[gname] = g
+        out[key] = d
+    return out
+
+
+def eval_rows(st: SplitTensors, args, nmax: int) -> np.ndarray:
+    """The rows `evaluate` would score (seeded subsample when nmax < len)."""
     rows = np.arange(len(st))
     if nmax and nmax < len(rows):
         rng = np.random.default_rng(args.seed + 1234)
         rows = np.sort(rng.choice(len(rows), size=nmax, replace=False))
+    return rows
+
+
+def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
+             with_tf: bool = False, breakdown: bool = False) -> dict:
+    model.eval()
+    rows = eval_rows(st, args, nmax)
     pred = predict(model, st, args, rows, teacher_forced=False)
     tgt = st.sp.cot[rows]
     hit = (pred == tgt)
@@ -225,9 +315,17 @@ def evaluate(model, st: SplitTensors, args, nmax: int, physn: int,
         htf = (ptf == tgt)
         m["acc_tok_tf"] = [round(float(x), 4) for x in htf.mean(0)]
         m["exact6_tf"] = round(float(htf.all(1).mean()), 4)
+    sel = vmask = omask = None
     if physn != 0:
-        pn, vr, orr = physics_metrics(st, rows, pred, physn if physn > 0 else 0)
-        m.update(phys_n=pn, valid=round(vr, 4), optimal=round(orr, 4))
+        sel, vmask, omask = physics_metrics(st, rows, pred, physn if physn > 0 else 0)
+        nsel = max(1, len(sel))
+        m.update(phys_n=int(len(sel)),
+                 valid=round(float(vmask.sum()) / nsel, 4),
+                 optimal=round(float(omask.sum()) / nsel, 4))
+    if breakdown:
+        bd = clarity_breakdown(st, rows, hit, sel, vmask, omask)
+        if bd:
+            m["by_clarity"] = bd
     model.train()
     return m
 
@@ -278,6 +376,8 @@ def main(argv=None):
     ap.add_argument("--testn", type=int, default=0, help="test rows in the final eval (0 = all)")
     ap.add_argument("--physn", type=int, default=500, help="plans replayed per interim eval (-1 all, 0 off)")
     ap.add_argument("--physn-final", type=int, default=4000, dest="physn_final")
+    ap.add_argument("--basen", type=int, default=2000,
+                    help="test rows for the SPEC 9 baselines (0 = all, -1 = skip)")
     ap.add_argument("--physics-impl", choices=["fast", "ref"], default="fast")
     ap.add_argument("--no-selftest", action="store_true")
     ap.add_argument("--no-validate", action="store_true")
@@ -288,6 +388,7 @@ def main(argv=None):
     dev = pick_device(a.device)
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
+    print("metric_defs " + json.dumps(METRIC_DEFS, sort_keys=True), flush=True)
     t_load = time.time()
     ds = ddata.DelpiData(a.data_dir, physics_impl=a.physics_impl, validate=not a.no_validate)
     print(f"data {json.dumps(ds.summary())} ({time.time() - t_load:.1f}s)", flush=True)
@@ -327,15 +428,33 @@ def main(argv=None):
     start_step = 0
     best_val, best_state = -1.0, None
     best_score = (-1.0, -1.0)
+    best_state_src = None
     if a.ckpt:
         ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
         model.load_state_dict(ck["model"])
-        if not a.eval_only and ck.get("opt") is not None:
-            opt.load_state_dict(ck["opt"])
-            start_step = int(ck.get("step", 0))
+        # Seed best_state from the checkpoint so the final "test" evaluation
+        # really runs on best-val weights even when no eval of the resumed run
+        # beats the loaded best_val.
+        best_state = {k: v.detach().cpu().clone() for k, v in ck["model"].items()}
+        best_state_src = a.ckpt
         best_val = float(ck.get("best_val", -1.0))
         best_score = (best_val, -1.0)
-        print(f"loaded {a.ckpt} step {ck.get('step')} best_val {best_val}", flush=True)
+        ck_step = int(ck.get("step", 0))
+        if not a.eval_only:
+            start_step = ck_step          # continue the step counter either way
+            if ck.get("opt") is not None:
+                opt.load_state_dict(ck["opt"])
+            else:
+                print(f"WARNING: {a.ckpt} carries no optimizer state; resuming "
+                      f"WEIGHTS ONLY from step {ck_step} with a fresh Adam "
+                      f"(momentum lost, lr warmup already past)", flush=True)
+        ck_val = (ck.get("val") or {}).get("exact6")
+        if ck_val is not None and best_val > float(ck_val) + 1e-12:
+            print(f"WARNING: {a.ckpt} holds weights with val exact6 {ck_val} while its "
+                  f"best_val is {best_val}; the seeded best_state is NOT the best-val "
+                  f"model", flush=True)
+        print(f"loaded {a.ckpt} step {ck_step} best_val {best_val} "
+              f"(start_step {start_step})", flush=True)
 
     t0 = time.time()
     step_sec = 0.0
@@ -370,8 +489,10 @@ def main(argv=None):
                     best_val = m["exact6"]
                     best_state = {k: v.detach().cpu().clone() for k, v in
                                   model.state_dict().items()}
-                    torch.save({"model": best_state, "step": step, "val": m,
-                                "best_val": best_val, "args": vars(a)}, best_path)
+                    best_state_src = None
+                    atomic_torch_save({"model": best_state, "opt": opt.state_dict(),
+                                       "step": step, "val": m, "best_val": best_val,
+                                       "args": vars(a)}, best_path)
         train_sec = time.time() - t0
         m = evaluate(model, va, a, a.evaln, a.physn)
         m["step"] = a.steps
@@ -381,24 +502,45 @@ def main(argv=None):
             best_score = sel_score(m)
             best_val = m["exact6"]
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            torch.save({"model": best_state, "step": a.steps, "val": m,
-                        "best_val": best_val, "args": vars(a)}, best_path)
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
-                    "step": a.steps, "val": m, "best_val": best_val, "args": vars(a)},
-                   final_path)
+            best_state_src = None
+            atomic_torch_save({"model": best_state, "opt": opt.state_dict(),
+                               "step": a.steps, "val": m, "best_val": best_val,
+                               "args": vars(a)}, best_path)
+        atomic_torch_save({"model": model.state_dict(), "opt": opt.state_dict(),
+                           "step": a.steps, "val": m, "best_val": best_val,
+                           "args": vars(a)}, final_path)
     else:
         train_sec = 0.0
         step_sec = 0.0
 
     nsteps_run = 0 if a.eval_only else max(0, a.steps - start_step)
-    test_last = evaluate(model, te, a, a.testn, a.physn_final, with_tf=True)
+    test_last = evaluate(model, te, a, a.testn, a.physn_final, with_tf=True,
+                         breakdown=True)
     print(f"test(final weights) {json.dumps(test_last)}", flush=True)
-    if best_state is not None:
+    if best_state is not None and not a.eval_only:
         model.load_state_dict(best_state)
-        test_best = evaluate(model, te, a, a.testn, a.physn_final, with_tf=True)
-        print(f"test(best-val weights) {json.dumps(test_best)}", flush=True)
+        test_best = evaluate(model, te, a, a.testn, a.physn_final, with_tf=True,
+                             breakdown=True)
+        src = best_state_src or best_path
+        print(f"test(best-val weights, from {src}) {json.dumps(test_best)}", flush=True)
     else:
+        # --eval-only never trains, so the loaded weights ARE the evaluated ones.
         test_best = test_last
+
+    # SPEC §9 reference points on the same test rows the model was scored on.
+    baselines = None
+    if a.basen >= 0:
+        rows_te = eval_rows(te, a, a.testn)
+        brows = rows_te[stride_sel(len(rows_te), a.basen)]
+        tb = time.time()
+        baselines = {
+            "rows": int(len(brows)),
+            "train_lookup": ddata.eval_train_lookup_baseline(tr.sp, te.sp, brows),
+            "blind_geometric": ddata.eval_blind_baseline(te.sp, brows),
+        }
+        baselines["train_lookup"]["train_n"] = len(tr.sp)
+        baselines["sec"] = round(time.time() - tb, 1)
+        print(f"baselines {json.dumps(baselines)}", flush=True)
 
     res = {
         "tag": a.tag,
@@ -414,7 +556,10 @@ def main(argv=None):
         "step_sec": round(step_sec, 1),
         "sec_per_step": round(step_sec / nsteps_run, 4) if nsteps_run else None,
         "best_val_exact6": best_val,
+        "best_state_from": best_state_src,
         "val_history": val_hist,
+        "metric_defs": METRIC_DEFS,
+        "baselines": baselines,
         "test": test_best,
         "test_final_weights": test_last,
         "ckpt_best": best_path if os.path.exists(best_path) else None,
