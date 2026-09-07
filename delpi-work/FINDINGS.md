@@ -273,3 +273,13 @@ breakdowns and top-5/rank metrics; `jobs/train_long.slurm` 12 h):
 | 5004398 | multi_seq_T8_curr | 8 inner iterations + d*-curriculum | ~10 h, 1.25 nh |
 
 Results in entry 8.
+
+Addendum (2026-09-07 23:50). Job 5004394 (`results/multi_amp_T8_smoke.json`)
+confirmed `--amp --innerT 8` on the A100: bf16 autocast active, 0.53 s/step
+(8 iterations in fp32 would be ~0.88 s; the fp32 4-iteration baseline is
+0.44 s), learning normal (val exact-6 0.061 at step 1500 vs 0.094 at step
+2000 for the baseline). The two fp32 innerT-8 jobs (5004397/5004398) were
+cancelled before starting and resubmitted with `--amp` and 60k steps
+(projected 8.8 h each, 1.1 nh): **5004416 multi_seq_T8_amp**,
+**5004417 multi_seq_T8_curr_amp**. Jobs 5004395 (curriculum) and 5004396
+(init from simple) are unchanged.
