@@ -6,9 +6,17 @@
 
 Covers: slide_o1 against the project's reference simulate.slide, the SPEC §1
 worked example, the four rejection cases (B == T, helper bounce, two (B, S)
-pairs, helper-free optimum), replay consistency, and a cross-check of d_star
-against the existing Rust move oracle (`datagen run` / forward_instance) on 200
-random 2-robot instances of env_1000.
+pairs, helper-free optimum), replay consistency, the SPEC §3b clarity
+statistics (alt_subgoals_dplus1, blind_candidates) on the worked example and on
+hand-built acceptance / rejection boards, the numpy and pure-Python joint-table
+backends against each other, and a cross-check of d_star against the existing
+Rust move oracle (`datagen run` / forward_instance) on 200 random 2-robot
+instances of env_1000.
+
+env_1000.pkl is OPTIONAL everywhere: when it is missing or cannot be unpickled
+(e.g. a Python without libbz2, which networkx needs on the pickle path) the
+tests that would use it print a SKIP line and run on the two mandatory
+hand-built grids instead.
 """
 from __future__ import annotations
 
@@ -82,18 +90,23 @@ def test_slide_o1_matches_reference():
                         for _ in range(30)] +
                        [(rng.randrange(16), rng.randrange(15), "S")
                         for _ in range(30)])]
-    if os.path.exists(ENV_PKL):
-        grids.append(_load_env(1000))
+    extra = _try_env(1000)
+    if extra is not None:
+        grids.append(extra)
     checked = 0
     for gd in grids:
         wr, wd = wall_sets(gd, 16)
         R = J.rays((wr, wd), 16)
-        for _ in range(4000):
+        # PER GRID: draw until 4000 *valid* (pos != other) samples are compared,
+        # so the bound below is met on the 2 mandatory grids alone.
+        done = 0
+        while done < 4000:
             pos = rng.randrange(256)
             other = rng.randrange(256)
             if other == pos:
                 continue
             d = rng.randrange(4)
+            done += 1
             got, by_robot = J.slide_o1(R, pos, d, other)
             ref = ref_slide(J.xy(pos), DIRECTIONS[d], {J.xy(other)}, wr, wd, 16)
             assert J.xy(got) == ref, (J.xy(pos), DIRECTIONS[d], J.xy(other),
@@ -102,7 +115,7 @@ def test_slide_o1_matches_reference():
             assert by_robot == (ref != free), (pos, d, other, by_robot)
             assert J.xy(R.stop[d][pos]) == free
             checked += 1
-    assert checked > 8000, checked
+    assert checked == 4000 * len(grids) >= 8000, (checked, len(grids))
 
 
 def test_worked_example():
@@ -202,7 +215,7 @@ def test_reject_support_is_helper_start():
 def test_replay_consistency_on_accepted():
     """Every accepted instance replays to SPEC: d* moves, one robot stop at B
     with H on S, mover on T at the end."""
-    gd = _load_env(1000) if os.path.exists(ENV_PKL) else _grid_spec()
+    gd = _try_env(1000) or _grid_spec()
     board = J.make_board(gd)
     rng = random.Random(4242)
     caps = J.TIERS["simple"]
@@ -228,6 +241,250 @@ def test_replay_consistency_on_accepted():
         assert r["cot"] == [a, t, b, J.cid(r["support"]), a,
                             J.cid(r["bottleneck"])]
     assert n_ok == 25, (n_ok, tried)
+
+
+# ------------------------------------------------- SPEC §3b clarity statistics
+
+# Board A = the SPEC §1 board plus one extra mirrored segment, 'S' on (7,8) /
+# 'N' on (7,9).  That gives the target (7,8) a SECOND way in: a mover sliding
+# down column 7 now stops on it.  Used below for the acceptance cases.
+BOARD_A_SEGMENTS = SPEC_SEGMENTS + [(7, 8, "S")]
+
+
+def _grid_a():
+    return make_grid(BOARD_A_SEGMENTS)
+
+
+def _xy_pairs(pairs):
+    return [(J.xy(b), J.xy(sp)) for (b, sp) in pairs]
+
+
+def _brute_alt_pairs(R, a0, b0, tid, d_star):
+    """Independent enumeration of SPEC §3b's alternative subgoals.
+
+    Depth-first over EVERY move sequence of length <= d_star + 1 (no joint
+    table, no BFS, no d_goal): whenever a prefix puts the mover on the target,
+    every M_dep pair seen on that prefix is on a joint path of cost
+    <= d_star + 1 and therefore counts.
+    """
+    pairs = set()
+
+    def dfs(a, b, k, seq):
+        if a == tid:
+            pairs.update(seq)
+            return
+        if k == d_star + 1:
+            return
+        for slot in (0, 1):
+            for dirn in range(4):
+                if slot == 0:
+                    na, br = J.slide_o1(R, a, dirn, b)
+                    if na == a:
+                        continue
+                    add = [(na, na + R.step[dirn])] if br else []
+                    dfs(na, b, k + 1, seq + add)
+                else:
+                    nb, _br = J.slide_o1(R, b, dirn, a)
+                    if nb == b:
+                        continue
+                    dfs(a, nb, k + 1, seq)
+
+    dfs(a0, b0, 0, [])
+    return sorted(pairs)
+
+
+def test_clarity_worked_example():
+    """SPEC §1 example -> alt_subgoals_dplus1 == 0 and blind_candidates == 1.
+
+    blind_candidates == 1: from p1 = (2,5) the mover's walls-only slides end at
+    (2,0) up, (2,15) down, (0,5) left, (15,5) right, so a blocker can only stop
+    it on a cell strictly inside one of those four rays.  The only such cell
+    from which a WALL slide reaches T = (7,8) is (2,8) going right, where the
+    'E' on (7,8) stops it exactly on T; the blocker then stands on
+    (2,8)+step(down) = (2,9).  That is the recorded (B, S), so the helper mark
+    carries no information here -- the degenerate case the review measured at
+    98.6% of the v1 simple tier.
+
+    alt_subgoals_dplus1 == 0: no OTHER dependent pair appears on any joint
+    solution of cost <= d*+1 = 4 (checked below against a full enumeration).
+    """
+    gd = _grid_spec()
+    R = J.make_board(gd)
+    r = J.analyze(gd, (2, 5), (13, 9), (7, 8), "simple")
+    assert r["accepted"] and r["d_star"] == 3
+
+    bp = J.blind_candidate_pairs(R, (2, 5), (7, 8))
+    assert _xy_pairs(bp) == [((2, 8), (2, 9))], _xy_pairs(bp)
+    assert J.blind_candidates(R, (2, 5), (7, 8), caps="simple") == 1
+    assert (r["B_id"], r["S_id"]) == bp[0]
+    # SPEC §3b: undefined (JSON null) on a tier whose mover may slide first
+    assert J.blind_candidates(R, (2, 5), (7, 8), caps="multi") is None
+
+    ap = J.alt_subgoal_pairs(R, (2, 5), (13, 9), (7, 8), r["d_star"])
+    assert _xy_pairs(ap) == [((2, 8), (2, 9))], _xy_pairs(ap)
+    assert ap == _brute_alt_pairs(R, J.cid((2, 5)), J.cid((13, 9)),
+                                  J.cid((7, 8)), r["d_star"])
+    assert J.alt_subgoals_dplus1(R, (2, 5), (13, 9), (7, 8), r["d_star"],
+                                 r["B_id"], r["S_id"]) == 0
+
+
+def test_blind_candidates_hand_built():
+    """Acceptance and rejection cases for SPEC §3b's helper-blind candidate set."""
+    Ra = J.make_board(_grid_a())
+    Rs = J.make_board(_grid_spec())
+
+    # ACCEPTANCE, two candidates: on board A the mover at (2,5) reaches
+    # T = (7,8) two ways -- a blocker on (2,9) stops it on (2,8), then right to
+    # the 'E' wall on (7,8); or a blocker on (8,5) stops it on (7,5), then down
+    # to the new 'S' wall on (7,8).  This is what --min-blind-candidates 2 keeps.
+    got = _xy_pairs(J.blind_candidate_pairs(Ra, (2, 5), (7, 8)))
+    assert got == [((7, 5), (8, 5)), ((2, 8), (2, 9))], got
+    assert J.blind_candidates(Ra, (2, 5), (7, 8), caps="simple") == 2
+
+    # REJECTION, B' == T: with T on the mover's own down ray the only two-slide
+    # shape would stop the mover ON the target, which SPEC §3b excludes.
+    assert J.blind_candidate_pairs(Rs, (2, 5), (2, 8)) == []
+
+    # REJECTION, S' == T: the blocker would have to stand on the target.
+    assert J.blind_candidate_pairs(Rs, (2, 5), (2, 9)) == []
+
+    # REJECTION, no two-slide shape at all: (0,0) -> (15,15) needs no blocker.
+    assert J.blind_candidate_pairs(Rs, (0, 0), (15, 15)) == []
+
+    # ACCEPTANCE with the blocker on the border: a blocker on (0,5) stops the
+    # mover's left slide on (1,5) (the walls-only slide would reach (0,5)), and
+    # (1,5) slides right to the east border (15,5) = T.
+    got = _xy_pairs(J.blind_candidate_pairs(Rs, (2, 5), (15, 5)))
+    assert got == [((1, 5), (0, 5))], got
+
+
+def test_alt_subgoals_hand_built():
+    """A hand-built instance whose subgoal is NOT alone at d*+1.
+
+    Board A, p1 = (2,5), p2 = (8,9), T = (7,8).  The optimum is still 3 moves
+    with (B, S) = ((2,8), (2,9)) -- helper left to the 'W' on (2,9), mover down
+    onto it, mover right to the 'E' on (7,8).  But a 4-move plan carries a
+    DIFFERENT dependent pair: helper up (8,9)->(8,0), mover up (2,5)->(2,0),
+    mover right stopped by the helper on (7,0), mover down to the new 'S' wall
+    on (7,8) = T.  So alt_subgoals_dplus1 == 1 with the alternative
+    ((7,0), (8,0)).
+    """
+    gd = _grid_a()
+    R = J.make_board(gd)
+    r = J.analyze(gd, (2, 5), (8, 9), (7, 8), "simple")
+    assert r["accepted"] is True, r["failed"]
+    assert r["d_star"] == 3
+    assert r["bottleneck"] == (2, 8) and r["support"] == (2, 9)
+
+    ap = J.alt_subgoal_pairs(R, (2, 5), (8, 9), (7, 8), r["d_star"])
+    assert _xy_pairs(ap) == [((7, 0), (8, 0)), ((2, 8), (2, 9))], _xy_pairs(ap)
+    assert ap == _brute_alt_pairs(R, J.cid((2, 5)), J.cid((8, 9)),
+                                  J.cid((7, 8)), r["d_star"])
+    assert J.alt_subgoals_dplus1(R, (2, 5), (8, 9), (7, 8), r["d_star"],
+                                 r["B_id"], r["S_id"]) == 1
+
+    # the same instance is also a two-candidate helper-blind case
+    assert J.blind_candidates(R, (2, 5), (7, 8), caps="simple") == 2
+
+    # the alternative really is one move worse: at cost exactly d* the pair is
+    # unique (SPEC §3 condition 3), which analyze already asserts
+    assert r["n_dep_pairs"] == 1
+
+
+def test_alt_subgoals_vs_brute_force_random():
+    """alt_subgoal_pairs == full enumeration of every sequence of length
+    <= d*+1, on random instances of the two mandatory grids."""
+    rng = random.Random(31337)
+    caps = dict(J.TIERS["multi"], dmin=1, dmax=3, max_depth=3)
+    n_cmp = 0
+    for gd in (_grid_spec(), _grid_a()):
+        R = J.make_board(gd)
+        table = J.joint_table(R)
+        tried = 0
+        want = n_cmp + 40
+        while n_cmp < want and tried < 20000:
+            tried += 1
+            a, b, t = rng.sample(range(256), 3)
+            r = J.analyze(gd, a, b, t, caps, board=R)
+            if r["d_star"] is None:
+                continue
+            n_cmp += 1
+            dg = J.d_goal_table(table, t)
+            got = J.alt_subgoal_pairs(R, a, b, t, r["d_star"], table=table,
+                                      dgoal=dg)
+            exp = _brute_alt_pairs(R, a, b, t, r["d_star"])
+            assert got == exp, (J.xy(a), J.xy(b), J.xy(t), r["d_star"],
+                                _xy_pairs(got), _xy_pairs(exp))
+    assert n_cmp >= 80, n_cmp
+
+
+def test_joint_table_backends_agree():
+    """The numpy joint table / reverse BFS and the pure-Python fallback must
+    produce identical transitions, robot-stop flags, d_goal and §3b pairs."""
+    gd = _grid_a()
+    R = J.make_board(gd)
+    tn = J.joint_table(R, "numpy")
+    tp = J.joint_table(R, "python")
+    assert tn.backend == "numpy" and tp.backend == "python"
+    for m in range(8):
+        assert list(tn.succ[m]) == list(tp.succ[m]), m
+        assert [bool(v) for v in tn.robot[m]] == list(tp.robot[m]), m
+    for t in ((7, 8), (0, 0), (15, 15)):
+        dn = list(J.d_goal_table(tn, t))
+        dp = list(J.d_goal_table(tp, t))
+        assert dn == dp, t
+    rng = random.Random(5)
+    for _ in range(6):
+        a, b, t = rng.sample(range(256), 3)
+        r = J.analyze(gd, a, b, t, dict(J.TIERS["multi"], dmin=1, dmax=3,
+                                        max_depth=3), board=R)
+        if r["d_star"] is None:
+            continue
+        pn = J.alt_subgoal_pairs(R, a, b, t, r["d_star"], table=tn)
+        pp = J.alt_subgoal_pairs(R, a, b, t, r["d_star"], table=tp)
+        assert pn == pp, (a, b, t)
+
+
+def test_make_board_rejects_wrong_size():
+    """A grid_data whose length is not n*n must fail loudly (it used to be
+    decoded as a different board)."""
+    gd6 = make_grid([], n=6)
+    assert len(gd6) == 36
+    try:
+        J.make_board(gd6)            # default n=16
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("expected an AssertionError on a 36-cell grid")
+    J.make_board(gd6, n=6)           # correct n is fine
+
+    # analyze / replay build the board themselves when none is passed, so the
+    # same assertion protects them ...
+    for call in (lambda: J.analyze(gd6, 0, 1, 2, "simple"),
+                 lambda: J.replay(gd6, (0, 1), [[0, 1]])):
+        try:
+            call()
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("expected an AssertionError on a 36-cell grid")
+
+    # ... and a board built for a DIFFERENT n than the call must not be used
+    # silently either.
+    R6 = J.make_board(gd6, n=6)
+    for call in (lambda: J.analyze(gd6, 0, 1, 2, "simple", board=R6),
+                 lambda: J.replay(gd6, (0, 1), [[0, 1]], board=R6)):
+        try:
+            call()
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("expected an AssertionError on n mismatch")
+    # with the right n both work (the move is legal on the empty 6x6 board)
+    r = J.analyze(gd6, 0, 1, 2, dict(J.TIERS["multi"], dmin=1, dmax=4,
+                                     max_depth=4), board=R6, n=6)
+    assert r["d_star"] is not None
+    assert len(J.replay(gd6, (0, 1), [[0, 1]], board=R6, n=6)) == 1
 
 
 def _brute_force_paths(R, a0, b0, t, dmax):
@@ -305,8 +562,9 @@ def test_dp_matches_brute_force_enumeration():
     """The layered DP must reproduce what explicit enumeration of every optimal
     sequence says, on 200 reachable instances with d* <= 4."""
     grids = [_grid_spec()]
-    if os.path.exists(ENV_PKL):
-        grids.append(_load_env(1000))
+    extra = _try_env(1000)
+    if extra is not None:
+        grids.append(extra)
     caps = dict(J.TIERS["multi"], dmin=1, dmax=4, max_depth=4)
     rng = random.Random(99)
     n_cmp = 0
@@ -362,14 +620,32 @@ def _load_env(env_id):
         return pickle.load(fh)["grid_data"]
 
 
+def _try_env(env_id):
+    """Optional extra board: None (with a SKIP line) when it cannot be loaded.
+
+    The file existing is not enough -- unpickling pulls in networkx, which
+    imports bz2, which is absent from some Python builds.
+    """
+    if not os.path.exists(ENV_PKL):
+        print("    SKIP env_%d: %s missing" % (env_id, ENV_PKL))
+        return None
+    try:
+        return _load_env(env_id)
+    except Exception as exc:
+        print("    SKIP env_%d: %s: %s" % (env_id, type(exc).__name__, exc))
+        return None
+
+
 def test_dstar_matches_rust_oracle():
     """200 random 2-robot instances of env_1000: d* from the joint BFS must
     equal the Rust move oracle's d_star on every solved item, and unsolved /
     relaxed_unreachable items must be unreachable for the BFS too."""
-    if not (os.path.exists(DATAGEN) and os.path.exists(ENV_PKL)):
-        print("    SKIP: datagen binary or env_1000.pkl missing")
+    if not os.path.exists(DATAGEN):
+        print("    SKIP: datagen binary missing")
         return
-    gd = _load_env(1000)
+    gd = _try_env(1000)
+    if gd is None:
+        return
     rng = random.Random(20260907)
     triples = []
     while len(triples) < 200:
@@ -429,10 +705,10 @@ def test_dstar_matches_rust_oracle():
 # ----------------------------------------------------------------- bench
 
 def bench(n_items=200):
-    if not os.path.exists(ENV_PKL):
-        print("bench: env_1000.pkl missing")
+    gd = _try_env(1000)
+    if gd is None:
+        print("bench: no env_1000.pkl, skipped")
         return
-    gd = _load_env(1000)
     board = J.make_board(gd)
     for tier in ("simple", "multi"):
         rng = random.Random(1234)

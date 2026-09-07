@@ -1,9 +1,22 @@
 # delpi stats: smoke_multi
 
-- data: `/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/smoke_multi`  tier: `None`
+- data: `/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/smoke_multi`  tier: `multi`
 - boards: 60 (with instances: 60), instances: 480
 - instances/board: mean 8.000, min 8, max 8 (over boards that yielded at least one)
-- support cell on the border row/column: 253 / 480 = 0.5271
+- support cell on the border row/column: 253 / 480 = 0.5271 (uniform baseline 0.2344)
+- support cell is a wall node (its cell string is non-empty): 480 / 480 = 1.0000 (board-average share of wall-node cells: 0.5000)
+
+## Border row/column share per marked cell
+
+Uniform baseline for one cell: (4n-4)/n^2 = 60/256 = 0.2344.
+
+| cell | on border | of | share | vs uniform |
+|---|---|---|---|---|
+| B | 192 | 480 | 0.4000 | +0.1656 |
+| S | 253 | 480 | 0.5271 | +0.2927 |
+| T | 228 | 480 | 0.4750 | +0.2406 |
+| p1 | 107 | 480 | 0.2229 | -0.0115 |
+| p2 | 73 | 480 | 0.1521 | -0.0823 |
 
 ## Per split
 
@@ -71,6 +84,22 @@
 | 10 | 20 | 0.0417 |
 | 20 | 1 | 0.0021 |
 | 24 | 1 | 0.0021 |
+
+### alt_subgoals_dplus1
+
+| value | count | share |
+|---|---|---|
+| 0 | 259 | 0.5396 |
+| 1 | 161 | 0.3354 |
+| 2 | 43 | 0.0896 |
+| 3 | 13 | 0.0271 |
+| 4 | 4 | 0.0083 |
+
+### blind_candidates
+
+| value | count | share |
+|---|---|---|
+| null | 480 | 1.0000 |
 
 ## Heat maps (counts, x = column 0..15, y = row 0..15)
 

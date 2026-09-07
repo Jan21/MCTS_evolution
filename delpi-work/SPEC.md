@@ -104,7 +104,8 @@ beyond strict uniqueness at the optimum (review 2026-09-07):
   != (B, S)` that occur as an `M_dep` edge `u -> v` on some joint path of
   cost `<= d* + 1`, i.e. with `d_start(u) + 1 + d_goal(v) <= d* + 1`
   (`d_start` from the forward BFS from `s0`, `d_goal` from the reverse BFS
-  for T, `u` not a goal state). 0 means no other subgoal is even one move
+  for T, `u` not a goal state; alternatives whose bottleneck is the target
+  itself, B' = T, DO count). 0 means no other subgoal is even one move
   worse. Filter: `--max-alt-subgoals K` rejects instances with a larger
   value (default: no filter).
 - `blind_candidates`: for tiers with `pre_max == 0` only (else JSON null):

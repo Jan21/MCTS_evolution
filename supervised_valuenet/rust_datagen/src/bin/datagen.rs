@@ -115,6 +115,19 @@ struct DelpiSimpleArgs {
     /// Override the tier's maximum d*.
     #[arg(long)]
     dmax: Option<u8>,
+    /// SPEC §3b: reject instances with more than K alternative (B', S')
+    /// subgoals on a path of cost <= d* + 1 (default: no filter).
+    #[arg(long)]
+    max_alt_subgoals: Option<u32>,
+    /// SPEC §3b: keep only instances with at least K helper-blind two-slide
+    /// subgoal candidates. 1 (the default) is no filter; > 1 requires a tier
+    /// with pre_max == 0.
+    #[arg(long, default_value_t = 1)]
+    min_blind_candidates: u32,
+    /// SPEC §5: disable the global de-duplication of identical
+    /// (robots, target, cot) keys across boards and splits.
+    #[arg(long)]
+    no_dedup_marks: bool,
     /// Scan every target fully and report per-tier candidate statistics
     /// (emits the same sample as a plain run).
     #[arg(long)]
@@ -143,6 +156,9 @@ impl DelpiSimpleArgs {
             post_max: self.post_max,
             dmin: self.dmin,
             dmax: self.dmax,
+            max_alt_subgoals: self.max_alt_subgoals,
+            min_blind_candidates: self.min_blind_candidates,
+            no_dedup_marks: self.no_dedup_marks,
             exhaustive: self.exhaustive,
             threads: self.threads,
             quiet: self.quiet,

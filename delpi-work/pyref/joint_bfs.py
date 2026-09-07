@@ -93,7 +93,14 @@ def rays(walls, n=N):
 
 
 def make_board(grid_data, n=N):
-    """grid_data -> Rays (reference physics: simulate.wall_sets + simulate.slide)."""
+    """grid_data -> Rays (reference physics: simulate.wall_sets + simulate.slide).
+
+    ``grid_data`` must have exactly ``n * n`` cells; a mismatch is an error, not
+    a silently mis-decoded board (``simulate.wall_sets`` decodes cell ``i`` as
+    ``(i % n, i // n)`` without a length check).
+    """
+    assert len(grid_data) == n * n, (
+        "grid_data has %d cells, n=%d (n*n=%d)" % (len(grid_data), n, n * n))
     return rays(wall_sets(grid_data, n), n)
 
 
@@ -143,6 +150,7 @@ def analyze(grid_data, p1, p2, T, caps, board=None, n=N):
     """
     cp = _caps(caps)
     R = board if board is not None else make_board(grid_data, n)
+    assert R.n == n, "board built for n=%d, called with n=%d" % (R.n, n)
     NB = R.nb
     a0 = cid(p1, n)
     b0 = cid(p2, n)
@@ -409,6 +417,7 @@ def replay(grid_data, robots, moves, board=None, n=N):
     (zero-displacement) move.
     """
     R = board if board is not None else make_board(grid_data, n)
+    assert R.n == n, "board built for n=%d, called with n=%d" % (R.n, n)
     pos = [cid(robots[0], n), cid(robots[1], n)]
     out = []
     for mv in moves:
@@ -427,3 +436,351 @@ def replay(grid_data, robots, moves, board=None, n=N):
             b = s = None
         out.append(((xy(pos[0], n), xy(pos[1], n)), br, b, s))
     return out
+
+
+# ------------------------------------------------------------ SPEC §3b clarity
+#
+# Two per-instance integers that quantify how "clear" an accepted subgoal is
+# beyond strict uniqueness at the optimum.  Both are always computable from the
+# board plus (p1, p2, T); neither depends on the generator.
+#
+#   alt_subgoals_dplus1  needs d_goal over ALL joint states for the target
+#                        (reverse BFS over the per-board joint transition
+#                        table) and d_start from s0 (forward BFS bounded by d*).
+#   blind_candidates     needs only the wall-only ray table (cheap, no BFS).
+
+UNREACH = 255           # sentinel distance in the joint distance tables
+
+
+def _numpy():
+    try:
+        import numpy
+    except ImportError:                                   # pragma: no cover
+        return None
+    return numpy
+
+
+class JointTable(object):
+    """Per-board joint transition table (SPEC §4): built ONCE per board.
+
+    ``succ[m][s]`` is the successor of joint state ``s = p1_id * nb + p2_id``
+    under move ``m = slot * 4 + dir``, or ``-1`` when that move has no
+    displacement or ``s`` is not a legal state (``p1_id == p2_id``).
+    ``robot[m][s]`` is True iff the stop was caused by the other robot (the
+    causal rule of SPEC §3: the walls-only slide would have gone further).
+
+    ``backend`` is ``"numpy"`` (arrays, the fast path used by the verifier and
+    the baselines) or ``"python"`` (lists of ints; same numbers, ~100x slower,
+    kept as an independent cross-check for the tests and for environments
+    without numpy).
+    """
+    __slots__ = ("n", "nb", "nbb", "step", "backend", "succ", "robot",
+                 "legal", "safe", "_np")
+
+    def __init__(self, R, backend=None):
+        np_ = _numpy() if backend in (None, "numpy") else None
+        if backend == "numpy" and np_ is None:            # pragma: no cover
+            raise ImportError("JointTable(backend='numpy') needs numpy")
+        self.n = R.n
+        self.nb = R.nb
+        self.nbb = R.nb * R.nb
+        self.step = R.step
+        if np_ is None:
+            self.backend = "python"
+            self._np = None
+            self.succ, self.robot = _joint_table_py(R)
+            self.legal = self.safe = None
+        else:
+            self.backend = "numpy"
+            self._np = np_
+            self.succ, self.robot = _joint_table_np(R, np_)
+            self.legal = self.succ >= 0
+            self.safe = np_.maximum(self.succ, 0)
+
+
+def joint_table(R, backend=None):
+    """Convenience wrapper: :class:`JointTable` for one board."""
+    return JointTable(R, backend=backend)
+
+
+def _joint_table_py(R):
+    nb = R.nb
+    nbb = nb * nb
+    succ = [[-1] * nbb for _ in range(8)]
+    robot = [[False] * nbb for _ in range(8)]
+    for a in range(nb):
+        base = a * nb
+        for b in range(nb):
+            if a == b:
+                continue
+            s = base + b
+            for d in range(4):
+                na, br = slide_o1(R, a, d, b)
+                if na != a:
+                    succ[d][s] = na * nb + b
+                    robot[d][s] = br
+                nbp, br2 = slide_o1(R, b, d, a)
+                if nbp != b:
+                    succ[4 + d][s] = a * nb + nbp
+                    robot[4 + d][s] = br2
+    return succ, robot
+
+
+def _blocked_matrix(R, d, np_):
+    """``M[a, b]`` = True iff a blocker on ``b`` shortens the slide of a robot
+    on ``a`` in direction ``d`` (b strictly after a, up to and including the
+    walls-only stop cell)."""
+    nb = R.nb
+    st = R.step[d]
+    M = np_.zeros((nb, nb), dtype=bool)
+    stop_d = R.stop[d]
+    for a in range(nb):
+        c = a
+        s_a = stop_d[a]
+        while c != s_a:
+            c += st
+            M[a, c] = True
+    return M
+
+
+def _joint_table_np(R, np_):
+    nb = R.nb
+    nbb = nb * nb
+    row = np_.arange(nb, dtype=np_.int32).reshape(nb, 1)   # p1 cell
+    col = np_.arange(nb, dtype=np_.int32).reshape(1, nb)   # p2 cell
+    valid = row != col
+    succ = np_.full((8, nbb), -1, dtype=np_.int32)
+    robot = np_.zeros((8, nbb), dtype=bool)
+    for d in range(4):
+        st = R.step[d]
+        stop = np_.asarray(R.stop[d], dtype=np_.int32)
+        blocked = _blocked_matrix(R, d, np_)               # [mover, blocker]
+        # slot 0: mover on `row`, other robot on `col`
+        na = np_.where(blocked, col - st, stop.reshape(nb, 1))
+        ok = valid & (na != row)
+        succ[d] = np_.where(ok, na * nb + col, -1).reshape(-1)
+        robot[d] = (ok & blocked).reshape(-1)
+        # slot 1: helper on `col`, other robot on `row`
+        bl_h = blocked.T                                   # [row, col] = M[col,row]
+        nbp = np_.where(bl_h, row - st, stop.reshape(1, nb))
+        ok = valid & (nbp != col)
+        succ[4 + d] = np_.where(ok, row * nb + nbp, -1).reshape(-1)
+        robot[4 + d] = (ok & bl_h).reshape(-1)
+    return succ, robot
+
+
+def d_goal_table(JT, T, n=N):
+    """Reverse BFS over the joint table: ``d_goal[s]`` for EVERY joint state.
+
+    Goal set = all states with ``p1_id == T`` (SPEC §1).  Returns an array (or
+    list, python backend) of length ``nb*nb``; :data:`UNREACH` where the goal
+    cannot be reached and on the illegal states ``p1 == p2``.
+    """
+    tid = cid(T, n)
+    nb, nbb = JT.nb, JT.nbb
+    if JT.backend == "numpy":
+        np_ = JT._np
+        d = np_.full(nbb, UNREACH, dtype=np_.int16)
+        cells = np_.arange(nb, dtype=np_.int64)
+        goals = (tid * nb + cells)[cells != tid]
+        d[goals] = 0
+        cur = np_.zeros(nbb, dtype=bool)
+        cur[goals] = True
+        k = 0
+        while k < UNREACH - 1:
+            k += 1
+            pred = np_.zeros(nbb, dtype=bool)
+            for m in range(8):
+                pred |= JT.legal[m] & cur[JT.safe[m]]
+            new = pred & (d == UNREACH)
+            if not new.any():
+                break
+            d[new] = k
+            cur = new
+        return d
+    d = [UNREACH] * nbb
+    cur = []
+    for b in range(nb):
+        if b != tid:
+            s = tid * nb + b
+            d[s] = 0
+            cur.append(s)
+    k = 0
+    curset = set(cur)
+    while cur and k < UNREACH - 1:
+        k += 1
+        nxt = []
+        for s in range(nbb):
+            if d[s] != UNREACH:
+                continue
+            for m in range(8):
+                v = JT.succ[m][s]
+                if v >= 0 and v in curset:
+                    d[s] = k
+                    nxt.append(s)
+                    break
+        cur = nxt
+        curset = set(nxt)
+    return d
+
+
+def d_start_table(JT, s0, maxd):
+    """Forward BFS from ``s0``, bounded by ``maxd`` moves.
+
+    ``maxd = d*`` is enough for :func:`alt_subgoal_pairs`: the edge test
+    ``d_start(u) + 1 + d_goal(v) <= d* + 1`` with ``d_goal >= 0`` forces
+    ``d_start(u) <= d*``.
+    """
+    nbb = JT.nbb
+    if JT.backend == "numpy":
+        np_ = JT._np
+        d = np_.full(nbb, UNREACH, dtype=np_.int16)
+        d[s0] = 0
+        frontier = np_.asarray([s0], dtype=np_.int64)
+        for k in range(1, int(maxd) + 1):
+            outs = []
+            for m in range(8):
+                v = JT.succ[m][frontier]
+                outs.append(v[v >= 0])
+            cand = np_.unique(np_.concatenate(outs)) if outs else None
+            if cand is None or cand.size == 0:
+                break
+            new = cand[d[cand] == UNREACH]
+            if new.size == 0:
+                break
+            d[new] = k
+            frontier = new
+        return d
+    d = [UNREACH] * nbb
+    d[s0] = 0
+    frontier = [s0]
+    for k in range(1, int(maxd) + 1):
+        nxt = []
+        for s in frontier:
+            for m in range(8):
+                v = JT.succ[m][s]
+                if v >= 0 and d[v] == UNREACH:
+                    d[v] = k
+                    nxt.append(v)
+        if not nxt:
+            break
+        frontier = nxt
+    return d
+
+
+def alt_subgoal_pairs(R, p1, p2, T, d_star, table=None, dgoal=None, n=N,
+                      exclude_b_eq_target=False):
+    """Every dependent pair ``(B', S')`` (cell ids) carried by an ``M_dep`` edge
+    ``u -> v`` on a joint path of cost ``<= d_star + 1`` (SPEC §3b).
+
+    ``u`` must be reachable from ``s0`` and must not itself be a goal state.
+    Returns a sorted list of ``(B_id, S_id)``.  Pass ``table`` (one per board)
+    and ``dgoal`` (one per target) to amortise the expensive parts.
+
+    ``exclude_b_eq_target`` drops the pairs whose ``B' == T`` (the mover's
+    dependent slide lands straight on the target).  SPEC §3b does NOT ask for
+    that filter -- the SPEC-literal default is False -- but the review that
+    motivated the field measured its numbers WITH the filter, so the reading is
+    ambiguous: on data/smoke_simple the histogram is
+    ``{0:332, 1:130, 2:16, 3:2}`` without it and ``{0:345, 1:135}`` with it.
+    """
+    a0, b0, tid = cid(p1, n), cid(p2, n), cid(T, n)
+    JT = table if table is not None else joint_table(R)
+    dg = dgoal if dgoal is not None else d_goal_table(JT, tid, n)
+    nb = JT.nb
+    s0 = a0 * nb + b0
+    ds = d_start_table(JT, s0, d_star)
+    budget = int(d_star) + 1
+    pairs = set()
+    if JT.backend == "numpy":
+        np_ = JT._np
+        U = np_.nonzero(ds != UNREACH)[0]
+        U = U[(U // nb) != tid]                     # u must not be a goal state
+        if U.size:
+            du = ds[U].astype(np_.int32)
+            for d in range(4):                      # slot 0 == the mover
+                v = JT.succ[d][U]
+                ok = (v >= 0) & JT.robot[d][U]
+                vv = np_.where(ok, v, 0)
+                gv = dg[vv].astype(np_.int32)
+                sel = ok & (dg[vv] != UNREACH) & (du + 1 + gv <= budget)
+                for vs in np_.unique(vv[sel]):
+                    b_id = int(vs) // nb
+                    if exclude_b_eq_target and b_id == tid:
+                        continue
+                    pairs.add((b_id, b_id + R.step[d]))
+        return sorted(pairs)
+    for s in range(JT.nbb):
+        du = ds[s]
+        if du == UNREACH or s // nb == tid:
+            continue
+        for d in range(4):
+            v = JT.succ[d][s]
+            if v < 0 or not JT.robot[d][s]:
+                continue
+            gv = dg[v]
+            if gv == UNREACH or du + 1 + gv > budget:
+                continue
+            b_id = v // nb
+            if exclude_b_eq_target and b_id == tid:
+                continue
+            pairs.add((b_id, b_id + R.step[d]))
+    return sorted(pairs)
+
+
+def alt_subgoals_dplus1(R, p1, p2, T, d_star, B, S, table=None, dgoal=None,
+                        n=N, exclude_b_eq_target=False):
+    """SPEC §3b ``alt_subgoals_dplus1``: how many distinct dependent pairs OTHER
+    than the accepted ``(B, S)`` appear on a joint solution of cost
+    ``<= d_star + 1``.  0 means no other subgoal is even one move worse."""
+    want = (cid(B, n), cid(S, n))
+    pairs = alt_subgoal_pairs(R, p1, p2, T, d_star, table=table, dgoal=dgoal,
+                              n=n, exclude_b_eq_target=exclude_b_eq_target)
+    return sum(1 for p in pairs if p != want)
+
+
+def blind_candidate_pairs(R, p1, T, n=N):
+    """SPEC §3b ``blind_candidates``: the pairs a HELPER-BLIND solver considers.
+
+    Distinct ``(B', S')`` with ``B' != T`` such that the mover alone, with a
+    static blocker parked on ``S'`` (``S'`` not in ``{p1, T}``), reaches ``T``
+    in exactly two slides: a first slide from ``p1`` causally stopped by the
+    blocker on ``B'`` (so ``S' = B' + step(dir)`` and the walls-only slide would
+    have gone further), then a WALL slide from ``B'`` to ``T``.
+
+    Returns a sorted list of ``(B_id, S_id)``.  Only meaningful for tiers with
+    ``pre_max == 0`` (the mover moves only after the helper has parked);
+    the caller is responsible for that gate.
+    """
+    a0, tid = cid(p1, n), cid(T, n)
+    pairs = set()
+    for d in range(4):
+        st = R.step[d]
+        stop = R.stop[d][a0]
+        if stop == a0:
+            continue                    # no legal slide from p1 in direction d
+        b_id = a0
+        while True:
+            b_id += st
+            if b_id == stop:
+                break                   # a blocker beyond `stop` is not causal
+            s_id = b_id + st
+            if b_id == tid or s_id == tid or s_id == a0:
+                continue
+            for d2 in range(4):
+                pos, br = slide_o1(R, b_id, d2, s_id)
+                if pos != b_id and not br and pos == tid:
+                    pairs.add((b_id, s_id))
+                    break
+    return sorted(pairs)
+
+
+def blind_candidates(R, p1, T, caps=None, n=N):
+    """Count of :func:`blind_candidate_pairs`, or ``None`` when ``caps`` names a
+    tier with ``pre_max > 0`` (SPEC §3b: the statistic is only defined when the
+    mover cannot move before the helper has parked)."""
+    if caps is not None:
+        cp = _caps(caps)
+        if cp["pre_max"] > 0:
+            return None
+    return len(blind_candidate_pairs(R, p1, T, n=n))

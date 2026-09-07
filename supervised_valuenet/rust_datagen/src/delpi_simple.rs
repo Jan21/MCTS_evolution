@@ -1,5 +1,5 @@
 //! `delpi_simple` — DeLPI-style one-helper subgoal instances on 2-robot
-//! Ricochet Robots boards. Implements delpi-work/SPEC.md §1–§7 (v1,
+//! Ricochet Robots boards. Implements delpi-work/SPEC.md §1–§7 (v1.1,
 //! 2026-09-07); the CLI wrapper lives in `bin/datagen.rs`.
 //!
 //! Layout of this file:
@@ -9,14 +9,18 @@
 //!   3. [`Tables`] — the per-board joint transition table over u16 states
 //!      `p1*ncells + p2` plus the reverse-adjacency CSR (SPEC §4).
 //!   4. [`analyze`] — the optimal-DAG classifier with the 8 acceptance
-//!      conditions of SPEC §3.
-//!   5. [`generate`] — per-board sampling (SPEC §5), JSONL + manifest
-//!      output (SPEC §6).
+//!      conditions of SPEC §3, plus the SPEC §3b clarity statistics
+//!      [`alt_subgoals_dplus1`] / [`blind_candidates`].
+//!   5. [`generate`] — per-board sampling and the global de-duplication pass
+//!      (SPEC §5), JSONL + manifest output (SPEC §6).
 //!
 //! Determinism: every random draw comes from a per-board [`Rng`] seeded from
 //! `(--seed, env_id)`, boards are generated independently and their output
 //! lines are concatenated in `env_id` order, so the bytes of `boards.jsonl`
-//! and `instances.jsonl` do not depend on `--threads`.
+//! and `instances.jsonl` do not depend on `--threads`. The v1.1 global
+//! de-duplication pass runs on the main thread over the collected boards in
+//! `env_id` order, so it is thread-independent too (a board's kept subset
+//! does now depend on the boards before it — see DESIGN §11).
 //!
 //! Robot-stop convention: an edge is a "robot stop" iff a walls-only slide
 //! from the same cell in the same direction would have gone FURTHER (the
@@ -101,8 +105,22 @@ impl Rng {
 /// Port of `nn/gen_grids.py::gen_walls`: border + `walls` mirrored interior
 /// segments placed by rejection sampling. Returned strings are sorted
 /// subsets of "ENSW", indexed by cell id `y*n + x`.
+/// Defence in depth for [`gen_walls`]: a board of side `n` holds only
+/// `2*n*(n-1)` interior segments, so a larger `walls` could never terminate.
+/// [`generate`] rejects that up front (SPEC §7); the library entry point
+/// clamps instead of hanging.
+pub fn placeable_interior_segments(n: u16) -> usize {
+    let nu = n as usize;
+    2 * nu * nu.saturating_sub(1)
+}
+
 pub fn gen_walls(n: u16, walls: usize, rng: &mut Rng) -> Vec<String> {
     let nu = n as usize;
+    // never spin forever: `walls` above the placeable cap is impossible, and
+    // even at the cap the rejection sampler gets a (very generous) attempt
+    // budget so a caller can never hang a whole Slurm job on this loop.
+    let walls = walls.min(placeable_interior_segments(n));
+    let mut attempts_left: u64 = 1_000_000 + 4_000 * walls as u64;
     let idx = |x: usize, y: usize| y * nu + x;
     let mut sides: Vec<[bool; 4]> = vec![[false; 4]; nu * nu]; // E N S W
     const E: usize = 0;
@@ -122,6 +140,10 @@ pub fn gen_walls(n: u16, walls: usize, rng: &mut Rng) -> Vec<String> {
     let letters = [NN, S, E, W]; // "NSEW"
     let mut placed = 0usize;
     while placed < walls {
+        if attempts_left == 0 {
+            break; // unreachable given the clamp above; never hang
+        }
+        attempts_left -= 1;
         let x = rng.below(nu);
         let y = rng.below(nu);
         let d = letters[rng.below(4)];
@@ -183,6 +205,49 @@ pub struct Tables {
     edges: Vec<u32>,
     rev_start: Vec<u32>,
     rev_pred: Vec<u16>,
+    /// `[cell*4 + dir]`: walls-only stop cell (no robots on the board).
+    ray: Vec<u16>,
+}
+
+/// O(1) slide of `c` in `dir` with a single blocker `q`, given the walls-only
+/// ray table. `robot_stop` is the CAUSAL rule of SPEC §3: true iff the
+/// walls-only slide would have gone further.
+#[inline]
+fn slide_one_ray(ray: &[u16], nu: usize, c: usize, dir: usize, q: usize) -> (usize, bool) {
+    let (cx, cy) = (c % nu, c / nu);
+    let w = ray[c * 4 + dir] as usize;
+    let (wx, wy) = (w % nu, w / nu);
+    let (qx, qy) = (q % nu, q / nu);
+    match dir {
+        0 => {
+            if qx == cx && qy < cy && qy >= wy {
+                ((qy + 1) * nu + cx, true)
+            } else {
+                (w, false)
+            }
+        }
+        1 => {
+            if qx == cx && qy > cy && qy <= wy {
+                ((qy - 1) * nu + cx, true)
+            } else {
+                (w, false)
+            }
+        }
+        2 => {
+            if qy == cy && qx < cx && qx >= wx {
+                (cy * nu + qx + 1, true)
+            } else {
+                (w, false)
+            }
+        }
+        _ => {
+            if qy == cy && qx > cx && qx <= wx {
+                (cy * nu + qx - 1, true)
+            } else {
+                (w, false)
+            }
+        }
+    }
 }
 
 impl Tables {
@@ -212,6 +277,19 @@ impl Tables {
         } else {
             Some(((e & 0xFFFF) as usize, e & ROBOT_STOP != 0))
         }
+    }
+
+    /// Walls-only stop cell of a slide from `c` in `dir` (no robots).
+    #[inline]
+    pub fn ray_stop(&self, c: usize, dir: usize) -> usize {
+        self.ray[c * 4 + dir] as usize
+    }
+    /// Slide `c` in `dir` with a single static blocker on `q`:
+    /// `(stop cell, robot_stop)` under the causal rule of SPEC §3. The stop
+    /// equals `c` when the slide does not move (not a legal move).
+    #[inline]
+    pub fn slide_blocked(&self, c: usize, dir: usize, q: usize) -> (usize, bool) {
+        slide_one_ray(&self.ray, self.n as usize, c, dir, q)
     }
 
     pub fn new(walls: &Walls) -> Tables {
@@ -265,42 +343,8 @@ impl Tables {
             }
         }
 
-        // O(1) slide of `c` in `dir` with a single blocker `q`.
         let slide_one = |c: usize, dir: usize, q: usize| -> (usize, bool) {
-            let (cx, cy) = (c % nu, c / nu);
-            let w = ray[c * 4 + dir] as usize;
-            let (wx, wy) = (w % nu, w / nu);
-            let (qx, qy) = (q % nu, q / nu);
-            match dir {
-                0 => {
-                    if qx == cx && qy < cy && qy >= wy {
-                        ((qy + 1) * nu + cx, true)
-                    } else {
-                        (w, false)
-                    }
-                }
-                1 => {
-                    if qx == cx && qy > cy && qy <= wy {
-                        ((qy - 1) * nu + cx, true)
-                    } else {
-                        (w, false)
-                    }
-                }
-                2 => {
-                    if qy == cy && qx < cx && qx >= wx {
-                        (cy * nu + qx + 1, true)
-                    } else {
-                        (w, false)
-                    }
-                }
-                _ => {
-                    if qy == cy && qx > cx && qx <= wx {
-                        (cy * nu + qx - 1, true)
-                    } else {
-                        (w, false)
-                    }
-                }
-            }
+            slide_one_ray(&ray, nu, c, dir, q)
         };
 
         let mut edges = vec![ILLEGAL; nstates * 8];
@@ -359,6 +403,7 @@ impl Tables {
             edges,
             rev_start,
             rev_pred,
+            ray,
         }
     }
 
@@ -454,12 +499,22 @@ pub const TIER_MULTI: Caps = Caps {
 impl Caps {
     /// Candidate `d*` window actually worth enumerating: `d* = h + pre + 1 +
     /// post` bounds the reachable lengths from both sides.
+    ///
+    /// Both sums are computed in `u16` and saturated: a `u8` addition here
+    /// wrapped silently in release builds and turned an impossible cap set
+    /// into an EMPTY window (empty dataset, exit 0). `GenConfig::caps`
+    /// additionally rejects cap sets whose sum is not representable and cap
+    /// sets whose window is empty (SPEC §7).
     pub fn d_window(&self) -> (u8, u8) {
-        let lo = self.dmin.max(1 + self.post_min);
-        let hi = self
-            .dmax
-            .min(self.helper_max + self.pre_max + 1 + self.post_max);
+        let lo = self.dmin.max(self.post_min.saturating_add(1));
+        let hi_cap = (self.helper_max as u16 + self.pre_max as u16 + 1 + self.post_max as u16)
+            .min(u8::MAX as u16) as u8;
+        let hi = self.dmax.min(hi_cap);
         (lo, hi)
+    }
+    /// `helper_max + pre_max + 1 + post_max` in `u16` (no wrap-around).
+    pub fn d_star_ceiling(&self) -> u16 {
+        self.helper_max as u16 + self.pre_max as u16 + 1 + self.post_max as u16
     }
     pub fn accepts(&self, a: &Analysis) -> bool {
         a.helper_slides <= self.helper_max
@@ -820,6 +875,180 @@ pub fn classify(
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Clarity statistics (SPEC §3b, v1.1)
+// ---------------------------------------------------------------------------
+
+/// SPEC §3b: the two per-instance "how clear is the subgoal" integers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clarity {
+    /// Distinct dependent pairs `(B', S') != (B, S)` reachable on a joint
+    /// path of cost `<= d* + 1`.
+    pub alt_subgoals_dplus1: u32,
+    /// Helper-blind two-slide subgoal candidates; `None` (JSON null) unless
+    /// the effective `pre_max == 0`.
+    pub blind_candidates: Option<u32>,
+}
+
+/// Reusable arrays for [`alt_subgoals_dplus1`] (a stamped, depth-bounded
+/// forward BFS over joint states — same trick as [`Scratch`]).
+pub struct ClarityScratch {
+    stamp: Vec<u32>,
+    dist: Vec<u8>,
+    generation: u32,
+    queue: VecDeque<u32>,
+    seen_order: Vec<u32>,
+    pairs: Vec<(u16, u16)>,
+}
+
+impl ClarityScratch {
+    pub fn new(nstates: usize) -> ClarityScratch {
+        ClarityScratch {
+            stamp: vec![0; nstates],
+            dist: vec![0; nstates],
+            generation: 0,
+            queue: VecDeque::new(),
+            seen_order: Vec::new(),
+            pairs: Vec::new(),
+        }
+    }
+    fn reset(&mut self) {
+        self.generation += 1;
+        if self.generation == 0 {
+            self.stamp.iter_mut().for_each(|s| *s = 0);
+            self.generation = 1;
+        }
+        self.queue.clear();
+        self.seen_order.clear();
+        self.pairs.clear();
+    }
+}
+
+/// SPEC §3b: the number of distinct dependent pairs `(B', S') != (B, S)`
+/// carried by an `M_dep` edge `u -> v` with `u` not a goal state and
+/// `d_start(u) + 1 + d_goal(v) <= d* + 1` — i.e. an alternative subgoal that
+/// is at most one move worse than the accepted one. `d_start` comes from a
+/// forward BFS from `s0` bounded at `d* + 1`; `dgoal` is the reverse BFS the
+/// caller already has.
+pub fn alt_subgoals_dplus1(
+    t: &Tables,
+    dgoal: &[u8],
+    target: usize,
+    p1: usize,
+    p2: usize,
+    a: &Analysis,
+    cs: &mut ClarityScratch,
+) -> u32 {
+    let ncells = t.ncells();
+    let budget = a.d_star as u32 + 1;
+    cs.reset();
+    let s0 = p1 * ncells + p2;
+    cs.stamp[s0] = cs.generation;
+    cs.dist[s0] = 0;
+    cs.queue.push_back(s0 as u32);
+    cs.seen_order.push(s0 as u32);
+    while let Some(u) = cs.queue.pop_front() {
+        let du = cs.dist[u as usize] as u32;
+        if du >= budget {
+            continue; // nothing deeper can carry a qualifying edge
+        }
+        for slot in 0..2usize {
+            for dir in 0..4usize {
+                if let Some((v, _)) = t.edge(u as usize, slot, dir) {
+                    if cs.stamp[v] != cs.generation {
+                        cs.stamp[v] = cs.generation;
+                        cs.dist[v] = (du + 1) as u8;
+                        cs.queue.push_back(v as u32);
+                        cs.seen_order.push(v as u32);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..cs.seen_order.len() {
+        let u = cs.seen_order[i] as usize;
+        let du = cs.dist[u] as u32;
+        if du + 1 > budget {
+            continue;
+        }
+        if u / ncells == target {
+            continue; // SPEC §3b: `u` must not be a goal state
+        }
+        for dir in 0..4usize {
+            let (v, robot) = match t.edge(u, 0, dir) {
+                Some(e) => e,
+                None => continue,
+            };
+            if !robot {
+                continue; // only M_dep edges carry a (B, S)
+            }
+            let dv = dgoal[v];
+            if dv == UNREACHABLE || du + 1 + dv as u32 > budget {
+                continue;
+            }
+            let (b, s) = (v / ncells, v % ncells);
+            if b == a.bottleneck && s == a.support {
+                continue; // the accepted pair itself
+            }
+            cs.pairs.push((b as u16, s as u16));
+        }
+    }
+    cs.pairs.sort_unstable();
+    cs.pairs.dedup();
+    cs.pairs.len() as u32
+}
+
+/// SPEC §3b: the subgoals a HELPER-BLIND solver would consider — distinct
+/// `(B', S')` with `B' != T`, `S'` not in `{p1, T}`, such that the mover
+/// alone with a static blocker on `S'` solves the instance in exactly two
+/// slides: `p1 -> B'` causally stopped by the blocker (the walls-only slide
+/// would go further, and `S' = B' + step(dir)`), then a WALL slide
+/// `B' -> T` (the blocker is still on `S'` but must not be what stops it).
+/// Depends only on the board, `p1` and `T` — never on the helper's start,
+/// which is exactly the point of the statistic.
+pub fn blind_candidates(t: &Tables, target: usize, p1: usize) -> u32 {
+    let ncells = t.ncells();
+    let mut out: Vec<(u16, u16)> = Vec::new();
+    for sp in 0..ncells {
+        if sp == p1 || sp == target {
+            continue;
+        }
+        for d1 in 0..4usize {
+            let (b, robot) = t.slide_blocked(p1, d1, sp);
+            if !robot || b == p1 || b == target {
+                continue; // no-op slide, wall stop, or B' == T
+            }
+            for d2 in 0..4usize {
+                if t.slide_blocked(b, d2, sp) == (target, false) {
+                    out.push((b as u16, sp as u16));
+                    break;
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.len() as u32
+}
+
+/// Both SPEC §3b statistics for one accepted candidate. `blind` is computed
+/// only when the effective caps have `pre_max == 0` (else JSON null).
+pub fn clarity(
+    t: &Tables,
+    dgoal: &[u8],
+    target: usize,
+    p1: usize,
+    p2: usize,
+    a: &Analysis,
+    blind_applicable: bool,
+    cs: &mut ClarityScratch,
+) -> Clarity {
+    Clarity {
+        alt_subgoals_dplus1: alt_subgoals_dplus1(t, dgoal, target, p1, p2, a, cs),
+        blind_candidates: blind_applicable.then(|| blind_candidates(t, target, p1)),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 5. Records, sampling and output (SPEC §5, §6)
 // ---------------------------------------------------------------------------
 
@@ -846,6 +1075,10 @@ struct InstanceRecord<'a> {
     n_optimal_paths: u64,
     moves: Vec<[u8; 2]>,
     cot: [u16; 6],
+    /// SPEC §3b (v1.1).
+    alt_subgoals_dplus1: u32,
+    /// SPEC §3b (v1.1); `null` unless the effective `pre_max == 0`.
+    blind_candidates: Option<u32>,
     split: &'a str,
 }
 
@@ -948,6 +1181,14 @@ pub struct GenConfig {
     pub post_max: Option<u8>,
     pub dmin: Option<u8>,
     pub dmax: Option<u8>,
+    /// SPEC §3b: reject instances with more than `K` alternative subgoals at
+    /// `d* + 1` (`None` = no filter).
+    pub max_alt_subgoals: Option<u32>,
+    /// SPEC §3b: require at least `K` helper-blind candidates. `1` (the
+    /// default) is NO filter; `> 1` errors on tiers with `pre_max > 0`.
+    pub min_blind_candidates: u32,
+    /// SPEC §5: disable the global `(robots, target, cot)` de-duplication.
+    pub no_dedup_marks: bool,
     pub exhaustive: bool,
     pub threads: usize,
     pub quiet: bool,
@@ -988,6 +1229,30 @@ impl GenConfig {
         if c.post_max < c.post_min {
             bail!("--post-max < --post-min");
         }
+        // SPEC §7: impossible caps must exit nonzero, never emit an empty
+        // dataset. `d* = h + pre + 1 + post` must be representable by the u8
+        // distance table, and the resulting d window must be non-empty.
+        let ceiling = c.d_star_ceiling();
+        if ceiling > MAX_DIST as u16 {
+            bail!(
+                "caps helper_max + pre_max + 1 + post_max = {} exceed the largest \
+                 representable d* ({MAX_DIST}); lower --helper-max / --pre-max / --post-max",
+                ceiling
+            );
+        }
+        let (lo, hi) = c.d_window();
+        if lo > hi {
+            bail!(
+                "impossible caps: the d* window is empty (lo {lo} > hi {hi}) for \
+                 helper_max {} pre_max {} post {}..{} dmin {} dmax {}",
+                c.helper_max,
+                c.pre_max,
+                c.post_min,
+                c.post_max,
+                c.dmin,
+                c.dmax
+            );
+        }
         Ok(c)
     }
 }
@@ -1020,15 +1285,32 @@ struct Manifest {
     /// instances (SPEC §5: boards may yield fewer than `--per-board`).
     instances_per_board: Vec<u64>,
     boards_below_per_board: u64,
+    /// SPEC §5: pool entries skipped by the global de-duplication pass
+    /// because an identical `(robots, target, cot)` key was already kept.
+    dedup_dropped: u64,
     wall_clock_s: f64,
     threads: usize,
 }
 
+/// SPEC §5 de-duplication key: `(robots, target, cot)` — cell ids, so it is
+/// board-independent by construction.
+type InstKey = (u16, u16, u16, [u16; 6]);
+
+/// One accepted, fully rendered instance in the board's pool. The global
+/// pass of SPEC §5 decides which pool entries survive.
+struct PoolEntry {
+    /// target cell id — the output order key within a board (SPEC §6).
+    target: usize,
+    key: InstKey,
+    line: String,
+}
+
 struct BoardOut {
     board_line: String,
-    instance_lines: Vec<String>,
+    /// Up to `4 * per_board` accepted instances (one per distinct target) in
+    /// target-visit order; `per_board` of them when `--no-dedup-marks`.
+    pool: Vec<PoolEntry>,
     split_idx: usize,
-    n_instances: usize,
     scanned: u64,
     accepted: u64,
     accepted_simple: u64,
@@ -1052,6 +1334,25 @@ fn run_board(
     let walls = Walls::from_grid_data(&grid_data, n);
     let tables = Tables::new(&walls);
     let mut sc = Scratch::new(tables.nstates());
+    let mut cs = ClarityScratch::new(tables.nstates());
+
+    // SPEC §3b: `blind_candidates` exists only for pre_max == 0 tiers; the
+    // two filters are applied at acceptance time (before pooling), so they
+    // must be evaluated for every accepted candidate when active. With the
+    // defaults (no --max-alt-subgoals, --min-blind-candidates 1 = no filter)
+    // the statistics are computed only for the instance actually kept.
+    let blind_applicable = caps.pre_max == 0;
+    let filter_at_acceptance =
+        cfg.max_alt_subgoals.is_some() || cfg.min_blind_candidates > 1;
+
+    // SPEC §5: collect a pool of up to 4 * per_board accepted instances and
+    // let the global pass pick; with de-duplication off the pool is exactly
+    // the pre-v1.1 selection (same targets, same picks, same bytes).
+    let pool_cap = if cfg.no_dedup_marks {
+        cfg.per_board
+    } else {
+        cfg.per_board.saturating_mul(4)
+    };
 
     // Prune caps: with --exhaustive one structural pass must also serve the
     // two built-in tiers, so the bail-out bound is the loosest of the three.
@@ -1073,14 +1374,15 @@ fn run_board(
     let mut accepted = 0u64;
     let mut accepted_simple = 0u64;
     let mut accepted_multi = 0u64;
-    let mut kept: Vec<(usize, usize, usize, Analysis)> = Vec::new(); // (T, p1, p2, a)
+    // (T, p1, p2, analysis, clarity, canonical moves)
+    let mut kept: Vec<(usize, usize, usize, Analysis, Clarity, Vec<[u8; 2]>)> = Vec::new();
 
     for &target in &order {
-        if !exhaustive && kept.len() >= cfg.per_board {
+        if !exhaustive && kept.len() >= pool_cap {
             break;
         }
         let dgoal = tables.goal_dist(target);
-        let mut hits: Vec<(usize, usize, Analysis)> = Vec::new();
+        let mut hits: Vec<(usize, usize, Analysis, Option<Clarity>)> = Vec::new();
         for p1 in 0..ncells {
             if p1 == target {
                 continue;
@@ -1108,23 +1410,51 @@ fn run_board(
                     }
                 }
                 if caps.accepts(&a) {
+                    // SPEC §3b filters are acceptance criteria: applied here,
+                    // before the per-target pick and before pooling.
+                    let clar = if filter_at_acceptance {
+                        let c = clarity(
+                            &tables, &dgoal, target, p1, p2, &a, blind_applicable, &mut cs,
+                        );
+                        if let Some(k) = cfg.max_alt_subgoals {
+                            if c.alt_subgoals_dplus1 > k {
+                                continue;
+                            }
+                        }
+                        if cfg.min_blind_candidates > 1
+                            && c.blind_candidates.unwrap_or(0) < cfg.min_blind_candidates
+                        {
+                            continue;
+                        }
+                        Some(c)
+                    } else {
+                        None
+                    };
                     accepted += 1;
-                    hits.push((p1, p2, a));
+                    hits.push((p1, p2, a, clar));
                 }
             }
         }
         // SPEC §5: one uniformly chosen accepted start per target, and only
         // while the board still needs instances (so --exhaustive draws the
         // same picks in the same order as a plain run).
-        if !hits.is_empty() && kept.len() < cfg.per_board {
+        if !hits.is_empty() && kept.len() < pool_cap {
             let pick = rng.below(hits.len());
-            let (p1, p2, a) = hits[pick];
-            kept.push((target, p1, p2, a));
+            let (p1, p2, a, clar) = hits[pick].clone();
+            // `dgoal` is still live here: the canonical sequence and the
+            // clarity statistics are computed once, at acceptance time, so
+            // the output loop never repeats the reverse BFS.
+            let clar = clar.unwrap_or_else(|| {
+                clarity(&tables, &dgoal, target, p1, p2, &a, blind_applicable, &mut cs)
+            });
+            let moves: Vec<[u8; 2]> = tables
+                .canonical_moves(&dgoal, p1 * ncells + p2)
+                .into_iter()
+                .map(|(s, d)| [s, d])
+                .collect();
+            kept.push((target, p1, p2, a, clar, moves));
         }
     }
-
-    // SPEC §6: instances in target-id order within the board.
-    kept.sort_by_key(|k| k.0);
 
     let board_line = serde_json::to_string(&BoardRecord {
         env_id,
@@ -1134,19 +1464,20 @@ fn run_board(
     })?;
 
     let xy = |c: usize| -> [u16; 2] { [(c % nu) as u16, (c / nu) as u16] };
-    let mut instance_lines = Vec::with_capacity(kept.len());
-    for (target, p1, p2, a) in &kept {
-        let dgoal = tables.goal_dist(*target);
-        let s0 = p1 * ncells + p2;
-        let moves: Vec<[u8; 2]> = tables
-            .canonical_moves(&dgoal, s0)
-            .into_iter()
-            .map(|(s, d)| [s, d])
-            .collect();
+    let mut pool = Vec::with_capacity(kept.len());
+    for (target, p1, p2, a, clar, moves) in kept.into_iter() {
+        let cot = [
+            p1 as u16,
+            target as u16,
+            p2 as u16,
+            a.support as u16,
+            p1 as u16,
+            a.bottleneck as u16,
+        ];
         let rec = InstanceRecord {
             env_id,
-            robots: [xy(*p1), xy(*p2)],
-            target: xy(*target),
+            robots: [xy(p1), xy(p2)],
+            target: xy(target),
             d_star: a.d_star,
             bottleneck: xy(a.bottleneck),
             support: xy(a.support),
@@ -1157,23 +1488,21 @@ fn run_board(
             n_optimal_paths: a.n_optimal_paths,
             moves,
             // SPEC §3: [p1, T, p2, S, p1, B]
-            cot: [
-                *p1 as u16,
-                *target as u16,
-                *p2 as u16,
-                a.support as u16,
-                *p1 as u16,
-                a.bottleneck as u16,
-            ],
+            cot,
+            alt_subgoals_dplus1: clar.alt_subgoals_dplus1,
+            blind_candidates: clar.blind_candidates,
             split: split_name,
         };
-        instance_lines.push(serde_json::to_string(&rec)?);
+        pool.push(PoolEntry {
+            target,
+            key: (p1 as u16, p2 as u16, target as u16, cot),
+            line: serde_json::to_string(&rec)?,
+        });
     }
 
     Ok(BoardOut {
         board_line,
-        n_instances: instance_lines.len(),
-        instance_lines,
+        pool,
         split_idx,
         scanned,
         accepted,
@@ -1198,9 +1527,25 @@ fn git_commit() -> String {
             Some(s)
         }
     };
-    try_dir("/scratch/project/open-37-42/petrhyner/MCTS_evolution")
-        .or_else(|| try_dir("."))
-        .unwrap_or_else(|| "unknown".to_string())
+    let dirty = |dir: &str| -> bool {
+        std::process::Command::new("git")
+            .args(["-C", dir, "status", "--porcelain"])
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
+    // Provenance of the BUILT tree: the crate's own source directory first,
+    // the working directory only as a fallback (SPEC §6).
+    for dir in [env!("CARGO_MANIFEST_DIR"), "."] {
+        if let Some(head) = try_dir(dir) {
+            return if dirty(dir) {
+                format!("{head}-dirty")
+            } else {
+                head
+            };
+        }
+    }
+    "unknown".to_string()
 }
 
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
@@ -1220,9 +1565,21 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 /// SPEC §5–§7 driver: generate every board selected by `--split`, sample
 /// instances, write `boards.jsonl` / `instances.jsonl` / `manifest.json`.
 pub fn generate(cfg: &GenConfig) -> Result<()> {
-    if cfg.n == 0 || (cfg.n as usize) * (cfg.n as usize) > 256 {
+    if cfg.n < 2 || (cfg.n as usize) * (cfg.n as usize) > 256 {
         bail!(
-            "--n {}: delpi-simple packs joint states into u16, so n*n must be <= 256 (n <= 16)",
+            "--n {}: delpi-simple needs n >= 2 and packs joint states into u16, \
+             so n*n must be <= 256 (2 <= n <= 16)",
+            cfg.n
+        );
+    }
+    // SPEC §7: gen_walls rejection-samples distinct interior segments, so a
+    // --walls above the placeable cap could never terminate.
+    let seg_cap = placeable_interior_segments(cfg.n);
+    if cfg.walls > seg_cap {
+        bail!(
+            "--walls {} exceeds the {} placeable interior segments of an n={} board",
+            cfg.walls,
+            seg_cap,
             cfg.n
         );
     }
@@ -1230,6 +1587,15 @@ pub fn generate(cfg: &GenConfig) -> Result<()> {
         bail!("--per-board must be >= 1");
     }
     let caps = cfg.caps()?;
+    // SPEC §3b: the helper-blind statistic is defined only for pre_max == 0.
+    if cfg.min_blind_candidates > 1 && caps.pre_max > 0 {
+        bail!(
+            "--min-blind-candidates {} needs a tier with pre_max == 0, but the \
+             effective caps have pre_max = {} (SPEC §3b)",
+            cfg.min_blind_candidates,
+            caps.pre_max
+        );
+    }
     let ranges = parse_split(&cfg.split)?;
     let mut jobs: Vec<(u64, usize)> = Vec::new(); // (env_id, split_idx)
     for (i, r) in ranges.iter().enumerate() {
@@ -1295,17 +1661,44 @@ pub fn generate(cfg: &GenConfig) -> Result<()> {
         .collect();
     let mut hist = vec![0u64; cfg.per_board + 1];
     let (mut scanned, mut acc, mut acc_s, mut acc_m) = (0u64, 0u64, 0u64, 0u64);
+    // SPEC §5: one sequential, env_id-ordered de-duplication pass over the
+    // per-board pools. Sequential on the main thread => --threads cannot
+    // change which instances survive (only lookups, never iteration, touch
+    // the hash set, so its order never reaches the output either).
+    let mut seen: std::collections::HashSet<InstKey> = std::collections::HashSet::new();
+    let mut dedup_dropped = 0u64;
     for r in results {
         let b = r?;
         boards_buf.extend_from_slice(b.board_line.as_bytes());
         boards_buf.push(b'\n');
-        for l in &b.instance_lines {
+        let mut chosen: Vec<(usize, String)> = Vec::with_capacity(cfg.per_board);
+        if cfg.no_dedup_marks {
+            // pool_cap == per_board in this mode: the pre-v1.1 selection.
+            for e in b.pool {
+                chosen.push((e.target, e.line));
+            }
+        } else {
+            for e in b.pool {
+                if chosen.len() >= cfg.per_board {
+                    break;
+                }
+                if seen.insert(e.key) {
+                    chosen.push((e.target, e.line));
+                } else {
+                    dedup_dropped += 1;
+                }
+            }
+        }
+        // SPEC §6: instances in target-id order within the board.
+        chosen.sort_by_key(|c| c.0);
+        for (_, l) in &chosen {
             inst_buf.extend_from_slice(l.as_bytes());
             inst_buf.push(b'\n');
         }
+        let n_instances = chosen.len();
         stats[b.split_idx].boards += 1;
-        stats[b.split_idx].instances += b.n_instances as u64;
-        hist[b.n_instances.min(cfg.per_board)] += 1;
+        stats[b.split_idx].instances += n_instances as u64;
+        hist[n_instances.min(cfg.per_board)] += 1;
         scanned += b.scanned;
         acc += b.accepted;
         acc_s += b.accepted_simple;
@@ -1320,7 +1713,7 @@ pub fn generate(cfg: &GenConfig) -> Result<()> {
 
     let manifest = Manifest {
         subcommand: "delpi-simple",
-        spec: "delpi-work/SPEC.md v1 (2026-09-07)",
+        spec: "delpi-work/SPEC.md v1.1 (2026-09-07)",
         args: cfg.clone(),
         caps,
         engine_git_commit: git_commit(),
@@ -1333,6 +1726,7 @@ pub fn generate(cfg: &GenConfig) -> Result<()> {
         exhaustive_accepted_multi: cfg.exhaustive.then_some(acc_m),
         instances_per_board: hist,
         boards_below_per_board: below,
+        dedup_dropped,
         wall_clock_s: t0.elapsed().as_secs_f64(),
         threads: cfg.threads.max(1),
     };
@@ -1343,7 +1737,8 @@ pub fn generate(cfg: &GenConfig) -> Result<()> {
     if !cfg.quiet {
         eprintln!(
             "[delpi-simple] done: {boards_total} boards, {instances_total} instances, \
-             {scanned} candidates scanned, {acc} accepted, {:.1}s",
+             {scanned} candidates scanned, {acc} accepted, {dedup_dropped} \
+             de-duplicated, {:.1}s",
             t0.elapsed().as_secs_f64()
         );
     }

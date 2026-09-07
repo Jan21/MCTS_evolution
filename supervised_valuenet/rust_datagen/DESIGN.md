@@ -484,6 +484,14 @@ stronger form:
   still holds here: `delpi_simple` uses only `Vec`-indexed tables (the joint
   transition table, the reverse-adjacency CSR, the DAG scratch arrays) and
   `BTreeSet` in tests.
+- **v1.1 exception (SPEC §5 global de-duplication).** With de-duplication on
+  (the default) a board's *kept* subset also depends on the boards with a
+  smaller `env_id`, because one sequential main-thread pass in `env_id` order
+  filters each board's pool of up to `4 * per_board` accepted instances
+  through a `HashSet<(robots, target, cot)>` that is only ever probed, never
+  iterated — so `--threads` still cannot change the bytes
+  (`tests/delpi_simple.rs::dedup_is_thread_independent_and_no_dedup_matches_v1`),
+  and `--no-dedup-marks` restores the per-board-only guarantee above.
 
 Everything else in §8 is unchanged; the pre-existing work-item pipeline
 (`datagen run|replay|boards|selftest`) remains RNG-free.
