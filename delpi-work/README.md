@@ -22,6 +22,14 @@ The generator itself is the project's Rust engine,
 `datagen delpi-simple`); it is the "-delpi_simple flag" of the data
 generator. Build: `cd supervised_valuenet/rust_datagen && cargo build --release`.
 
+## Results so far (FINDINGS 6, 2026-09-07)
+
+| tier | decoding | exact 6-token CoT on unseen boards | predicted plan optimal |
+|---|---|---|---|
+| simple | sequential | 99.06% | 99.02% |
+| simple | parallel | 98.35% | 98.35% |
+| multi | sequential | 29.85% | 30.75% |
+
 ## Run
 
 ```bash

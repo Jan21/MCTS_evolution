@@ -169,3 +169,59 @@ The marks-lookup leak of entry 4 is closed (0.0% exact-6 on both tiers);
 the helper-blind property of the simple tier is unchanged by design.
 Training runs on these sets: jobs 4997808 (simple, seq), 4997809 (simple,
 par), 4997810 (multi, seq); results in entry 6.
+
+## 6. Full training runs on the v1.1 datasets (2026-09-07, jobs 4997808/4997809/4997810)
+
+`sbatch -J <name> delpi-work/jobs/train.slurm delpi-work/data/<tier> <mode> <tag> 40000`
+(qgpu, one A100-40GB each, all three on acn25; logs `runs/delpi/<name>-<job>.out`;
+results `results/<tag>.json` with `metric_defs`, `baselines`, `val_history`,
+`test.by_clarity`; checkpoints `data/ckpt/<tag>/{best,final}.pt`, scratch
+only). Model: d 128, 4 heads, 4 inner iterations, 301,056 parameters; bs 128,
+Adam 1e-3, warmup 1000, grad clip 1, 40k steps, no curriculum. Test = the
+8,000 instances of the 1,000 held-out boards, free-run decoding; the physics
+replay of the predicted (S, B) plan on a 4,000-row stride (`metric_defs`).
+
+| run | job | elapsed | s/step | acc S | acc B | exact-6 | plan valid | plan optimal |
+|---|---|---|---|---|---|---|---|---|
+| simple_seq_s0 | 4997808 | 4:53:45 (0.61 nh) | 0.438 | 0.9912 | 0.9945 | 0.9906 | 0.9902 | 0.9902 |
+| simple_par_s0 | 4997809 | 0:49:57 (0.1 nh) | 0.074 | 0.9874 | 0.9910 | 0.9835 | 0.9835 | 0.9835 |
+| multi_seq_s0 | 4997810 | 4:53:13 (0.61 nh) | 0.437 | 0.3255 | 0.3359 | 0.2985 | 0.3417 | 0.3075 |
+
+Baselines on the same test rows (from each results JSON):
+- simple_seq_s0: helper-blind exact 0.9935 (coverage 1.0, unique 0.985), train-lookup exact-6 0.0 (coverage 0.002)
+- multi_seq_s0: helper-blind exact 0.0785 (coverage 0.3605, unique 0.359), train-lookup exact-6 0.0 (coverage 0.015) (the geometric solver is applied only
+  where a two-slide mover plan exists on the multi tier)
+
+Breakdown by clarity statistic (test):
+- simple_seq_s0: alt_subgoals_dplus1: eq0 n=5631 exact6=0.9904 optimal=0.9897; gt0 n=2369 exact6=0.9911 optimal=0.9917 / blind_candidates: eq1 n=7894 exact6=0.9928 optimal=0.9926; gt1 n=106 exact6=0.8302 optimal=0.8182
+- simple_par_s0: alt_subgoals_dplus1: eq0 n=5631 exact6=0.9844 optimal=0.9854; gt0 n=2369 exact6=0.9814 optimal=0.9791 / blind_candidates: eq1 n=7894 exact6=0.9885 optimal=0.9886; gt1 n=106 exact6=0.6132 optimal=0.6182
+- multi_seq_s0: alt_subgoals_dplus1: eq0 n=4510 exact6=0.3328 optimal=0.3373; gt0 n=3490 exact6=0.2542 optimal=0.2686
+
+Validation exact-6 by step: simple seq 2000: 0.798, 8000: 0.962, 14000: 0.980, 20000: 0.984, 26000: 0.982, 32000: 0.985, 38000: 0.986, 40000: 0.989; simple par
+2000: 0.867, 8000: 0.958, 14000: 0.970, 20000: 0.973, 26000: 0.979, 32000: 0.979, 38000: 0.983, 40000: 0.980; multi seq 2000: 0.093, 8000: 0.203, 14000: 0.240, 20000: 0.265, 26000: 0.274, 32000: 0.281, 38000: 0.299, 40000: 0.301.
+
+Reading.
+1. Simple tier: solved. Sequential CoT reaches 99.06% exact six-token
+   chains on unseen boards and 99.02% of its plans replay optimally, level
+   with the helper-blind geometric baseline (99.35%). Where the helper's
+   position is actually needed (106 test rows with two geometric
+   candidates) the sequential model gets 83.0% and the parallel one 61.3%,
+   so sequential decoding does use the helper mark, parallel decoding
+   barely does. Copy tokens are perfect; the whole error is in S.
+2. Multi tier: not solved by this model. 29.85% exact chains and 30.75%
+   optimal plans (34.2% playable within two extra moves). Given the true S,
+   B is right 87.0% of the time under teacher forcing
+   (acc_tok_tf[5] = 0.8695), so the missing capability is
+   finding S — the helper's parking cell — when legs are several slides
+   long. The validation curve was still rising at 40k (0.2805 at 32k,
+   0.299 at 38k), so the run is under-trained rather than plateaued, and
+   instances with a one-move-worse alternative subgoal are harder
+   (25.4% vs 33.3%).
+3. Cost: the three runs together used 1.32 node-hours; the whole day's
+   compute (generation, verification, smoke, runs) is under 1.5 node-hours.
+
+Next levers, in the order delpi-lab's lessons suggest: a d*-ordered
+curriculum on the multi tier (start at four-move instances, then 5..8) with
+more inner iterations for the S token; longer budgets (the curve is still
+rising); more boards rather than more instances per board; and the
+`--min-blind-candidates 2` tier so the simple tier also requires the helper.

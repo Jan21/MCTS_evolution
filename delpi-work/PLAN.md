@@ -164,7 +164,7 @@ Rust changes: `supervised_valuenet/rust_datagen/src/delpi_simple.rs`,
    d* = 3) and `multi` (helper <= 3 slides, mover <= 2 before B, 1..2 after,
    d* 4..8). Train on `simple` first. Full contract: `SPEC.md`.
 
-## 7. Order of work
+## 7. Order of work (all steps done 2026-09-07; results in FINDINGS 1-6)
 
 1. Rust generator + tests + build (login node, cargo offline).
 2. Smoke: 200 boards on the login node (seconds), pyref verification + stats.
