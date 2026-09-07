@@ -448,3 +448,42 @@ Phase 0 (lead): this file + crate skeleton. Then:
 Nothing ships until the full battery is green and VERIFICATION.md carries the
 exact counts. If a gate cannot be met, STOP and write up why — a documented
 blocker beats a silently divergent labeler.
+
+## 11. Amendment to §8: seeded randomness in `delpi_simple` (2026-09-07)
+
+§8 says "no RNG anywhere in the engine". The `delpi-simple` subcommand
+(`src/delpi_simple.rs`, contract in `delpi-work/SPEC.md`) needs one: it
+*generates* its own boards (a port of `nn/gen_grids.py::gen_walls`) and
+subsamples instances per board, so there is no work file to be deterministic
+against. §8 is amended as follows, and the determinism guarantee is kept in a
+stronger form:
+
+- **The seed is a CLI argument** (`--seed`, default 0), so the same arguments
+  produce byte-identical `boards.jsonl` and `instances.jsonl`. There is no
+  entropy source, no clock and no address-dependent value in any decision
+  path. The only wall-clock in the output is `wall_clock_s` in
+  `manifest.json`, which is a report field, not an input to anything.
+- **All randomness is confined to `src/delpi_simple.rs`** — the inline
+  SplitMix64 + xoshiro256\*\* `Rng` there is the whole of it; no other module
+  gained an RNG and no existing module calls into it. `physics`, `board`,
+  `move_oracle`, `subgoal` and `io` are unchanged.
+- **The PRNG is per board, not per run.** `Rng::seeded(seed, env_id)` mixes
+  `seed * 0x9E3779B97F4A7C15 ^ (env_id + 1) * 0xD1B54A32D192ED03` through
+  SplitMix64 into the xoshiro state (SPEC §2). A board's wall layout, its
+  random target order and its instance picks all come from that one stream,
+  so a board's records depend on `(--seed, env_id)` and its flags alone —
+  never on which other boards were generated, or in what order.
+- **`--threads` therefore cannot change the bytes.** Boards are independent
+  rayon tasks whose JSON lines are collected in `env_id` order and
+  concatenated by the main thread; instances are emitted in
+  `(env_id, target id)` order. `tests/delpi_simple.rs::
+  cli_output_is_deterministic_across_threads` pins this: two `--threads 1`
+  runs and one `--threads 4` run must produce byte-identical
+  `boards.jsonl`/`instances.jsonl`.
+- The §8 rule that no HashMap/HashSet iteration order may leak into output
+  still holds here: `delpi_simple` uses only `Vec`-indexed tables (the joint
+  transition table, the reverse-adjacency CSR, the DAG scratch arrays) and
+  `BTreeSet` in tests.
+
+Everything else in §8 is unchanged; the pre-existing work-item pipeline
+(`datagen run|replay|boards|selftest`) remains RNG-free.

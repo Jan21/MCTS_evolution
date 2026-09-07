@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use rust_datagen::delpi_simple::{generate as delpi_generate, GenConfig};
 use rust_datagen::io::{run_work, selftest, EngineOpts, Mode};
 
 #[derive(Parser)]
@@ -58,6 +59,9 @@ enum Cmd {
     /// Board precompute: accepts "board" items only; writes sidecars via
     /// sidecar_out (resolved under --sidecar-dir) and manifest result lines.
     Boards(IoArgs),
+    /// Generate the delpi_simple dataset (delpi-work/SPEC.md §1-§7):
+    /// boards.jsonl + instances.jsonl + manifest.json under --out-dir.
+    DelpiSimple(DelpiSimpleArgs),
     /// Run the embedded golden mini-corpus end-to-end and verify results +
     /// the determinism contract.
     Selftest {
@@ -65,6 +69,85 @@ enum Cmd {
         #[arg(long, default_value_t = 4)]
         threads: usize,
     },
+}
+
+/// `datagen delpi-simple` (delpi-work/SPEC.md §7). All flags are echoed into
+/// `manifest.json`; the tier presets are overridden by any explicit cap flag.
+#[derive(Args)]
+struct DelpiSimpleArgs {
+    /// Output directory (boards.jsonl, instances.jsonl, manifest.json).
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Master seed; the per-board PRNG is seeded from (seed, env_id).
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Board side length (n*n must be <= 256).
+    #[arg(long, default_value_t = 16)]
+    n: u16,
+    /// Interior wall segments per board (gen_grids density).
+    #[arg(long, default_value_t = 48)]
+    walls: usize,
+    /// env_id ranges, `name=lo-hi` comma separated; boards outside every
+    /// range are not generated.
+    #[arg(long, default_value = "train=0-17999,val=18000-18999,test=19000-19999")]
+    split: String,
+    /// Maximum kept instances per board (one per target).
+    #[arg(long, default_value_t = 8)]
+    per_board: usize,
+    /// Cap preset: `simple` (h1/pre0/post1, d*=3) or `multi`.
+    #[arg(long, default_value = "simple")]
+    tier: String,
+    /// Override the tier's helper-slide cap.
+    #[arg(long)]
+    helper_max: Option<u8>,
+    /// Override the tier's mover-wall-slides-before-B cap.
+    #[arg(long)]
+    pre_max: Option<u8>,
+    /// Override the tier's minimum mover wall slides after B.
+    #[arg(long)]
+    post_min: Option<u8>,
+    /// Override the tier's maximum mover wall slides after B.
+    #[arg(long)]
+    post_max: Option<u8>,
+    /// Override the tier's minimum d*.
+    #[arg(long)]
+    dmin: Option<u8>,
+    /// Override the tier's maximum d*.
+    #[arg(long)]
+    dmax: Option<u8>,
+    /// Scan every target fully and report per-tier candidate statistics
+    /// (emits the same sample as a plain run).
+    #[arg(long)]
+    exhaustive: bool,
+    /// Worker threads (output bytes do not depend on this).
+    #[arg(long, default_value_t = 16)]
+    threads: usize,
+    /// Suppress progress on stderr.
+    #[arg(long)]
+    quiet: bool,
+}
+
+impl DelpiSimpleArgs {
+    fn to_config(&self) -> GenConfig {
+        GenConfig {
+            out_dir: self.out_dir.clone(),
+            seed: self.seed,
+            n: self.n,
+            walls: self.walls,
+            split: self.split.clone(),
+            per_board: self.per_board,
+            tier: self.tier.clone(),
+            helper_max: self.helper_max,
+            pre_max: self.pre_max,
+            post_min: self.post_min,
+            post_max: self.post_max,
+            dmin: self.dmin,
+            dmax: self.dmax,
+            exhaustive: self.exhaustive,
+            threads: self.threads,
+            quiet: self.quiet,
+        }
+    }
 }
 
 /// Count newline bytes for the progress ETA (file inputs only; the work
@@ -129,6 +212,7 @@ fn main() -> ExitCode {
         Cmd::Run(a) => run_io(a, Mode::Run),
         Cmd::Replay(a) => run_io(a, Mode::Replay),
         Cmd::Boards(a) => run_io(a, Mode::Boards),
+        Cmd::DelpiSimple(a) => delpi_generate(&a.to_config()),
         Cmd::Selftest { threads } => selftest(*threads),
     };
     match res {

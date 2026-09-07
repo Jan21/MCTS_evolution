@@ -1,0 +1,514 @@
+"""Data loading + physics for the delpi_simple chain-of-thought trainer.
+
+Reads the generator output of SPEC §6 (`boards.jsonl`, `instances.jsonl`,
+`manifest.json`) and turns it into the model input contract of SPEC §8:
+
+  * per board: 256 wall-configuration ids in 0..15, bit0 N / bit1 E / bit2 S /
+    bit3 W, with both sides of every interior segment marked and the border
+    marked (a pure-numpy re-derivation of `simulate.wall_sets`; the equality is
+    checked by `selftest_wall_ids`);
+  * per instance: the three mark ids (p1, p2, T), the six CoT ids
+    [p1, T, p2, S, p1, B], d*, and the split.
+
+It also supplies the slide physics used by the trainer's plan check.
+`FastPhysics` precomputes, per board and direction, the wall-only stop cell of
+every cell (four O(n^2) scans) and resolves a single blocking robot in O(1);
+`RefPhysics` calls `simulate.slide` directly.  `selftest_physics` asserts the
+two agree over every (cell, direction, blocker) triple of a few boards.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+# ---------------------------------------------------------------- conventions
+
+# SPEC §1: direction indices follow simulate.DIRECTIONS.
+DIR_NAMES = ("up", "down", "left", "right")
+DIR_STEPS = ((0, -1), (0, +1), (-1, 0), (+1, 0))
+
+# Where the project's reference physics lives (only needed for the self-tests
+# and for --physics-impl ref).
+SV_PATH = os.environ.get(
+    "DELPI_SV_PATH",
+    "/scratch/project/open-37-42/petrhyner/MCTS_evolution/supervised_valuenet",
+)
+
+
+def _import_simulate():
+    if SV_PATH not in sys.path:
+        sys.path.insert(0, SV_PATH)
+    import simulate  # noqa: E402
+
+    return simulate
+
+
+# ------------------------------------------------------------- wall config ids
+
+
+def wall_ids_from_grid_data(grid_data: Sequence[str], n: Optional[int] = None) -> np.ndarray:
+    """SPEC §8 wall-configuration ids for every cell, in cell-id order (y*n+x).
+
+    bit0 N, bit1 E, bit2 S, bit3 W.  Both sides of an interior segment are
+    marked (the neighbour's mirror letter counts) and the border is marked,
+    exactly like the (walls_right, walls_down) sets of `simulate.wall_sets`.
+    """
+    if n is None:
+        n = int(round(len(grid_data) ** 0.5))
+    assert n * n == len(grid_data), f"grid_data length {len(grid_data)} is not {n}^2"
+    has = np.zeros((4, n, n), dtype=bool)  # own letters: 0=N 1=E 2=S 3=W, [y, x]
+    for idx, cell in enumerate(grid_data):
+        x, y = idx % n, idx // n
+        for ch in cell:
+            if ch == "N":
+                has[0, y, x] = True
+            elif ch == "E":
+                has[1, y, x] = True
+            elif ch == "S":
+                has[2, y, x] = True
+            elif ch == "W":
+                has[3, y, x] = True
+            else:
+                raise ValueError(f"cell {idx}: bad wall letter {ch!r} in {cell!r}")
+    hN, hE, hS, hW = has
+
+    N = hN.copy()
+    N[1:, :] |= hS[:-1, :]      # 'S' on the cell above
+    N[0, :] = True              # border
+
+    S = hS.copy()
+    S[:-1, :] |= hN[1:, :]      # 'N' on the cell below
+    S[n - 1, :] = True
+
+    E = hE.copy()
+    E[:, :-1] |= hW[:, 1:]      # 'W' on the cell to the right
+    E[:, n - 1] = True
+
+    W = hW.copy()
+    W[:, 1:] |= hE[:, :-1]      # 'E' on the cell to the left
+    W[:, 0] = True
+
+    ids = N.astype(np.int64) + 2 * E + 4 * S + 8 * W
+    return ids.reshape(-1)
+
+
+def wall_ids_via_wall_sets(grid_data: Sequence[str], n: Optional[int] = None) -> np.ndarray:
+    """Same ids derived from `simulate.wall_sets` (reference path, slow)."""
+    simulate = _import_simulate()
+    if n is None:
+        n = int(round(len(grid_data) ** 0.5))
+    wr, wd = simulate.wall_sets(list(grid_data), n)
+    out = np.zeros(n * n, dtype=np.int64)
+    for y in range(n):
+        for x in range(n):
+            v = 0
+            if y == 0 or (x, y - 1) in wd:
+                v |= 1
+            if x == n - 1 or (x, y) in wr:
+                v |= 2
+            if y == n - 1 or (x, y) in wd:
+                v |= 4
+            if x == 0 or (x - 1, y) in wr:
+                v |= 8
+            out[y * n + x] = v
+    return out
+
+
+def selftest_wall_ids(boards: Sequence[dict], nboards: int = 3) -> int:
+    """Assert the numpy path equals the `simulate.wall_sets` path. Returns #boards."""
+    k = 0
+    for rec in boards[:nboards]:
+        n = rec.get("n") or int(round(len(rec["grid_data"]) ** 0.5))
+        a = wall_ids_from_grid_data(rec["grid_data"], n)
+        b = wall_ids_via_wall_sets(rec["grid_data"], n)
+        if not np.array_equal(a, b):
+            bad = int(np.argmax(a != b))
+            raise AssertionError(
+                f"wall id mismatch on env {rec.get('env_id')} cell {bad}: "
+                f"numpy={a[bad]} wall_sets={b[bad]}"
+            )
+        k += 1
+    return k
+
+
+# ------------------------------------------------------------------- physics
+
+
+class FastPhysics:
+    """Single-blocker slide physics from precomputed wall-stop tables."""
+
+    def __init__(self, grid_data: Sequence[str], n: Optional[int] = None):
+        if n is None:
+            n = int(round(len(grid_data) ** 0.5))
+        self.n = n
+        self.ncell = n * n
+        w = wall_ids_from_grid_data(grid_data, n).reshape(n, n)  # [y, x]
+        wallN = (w & 1) > 0
+        wallE = (w & 2) > 0
+        wallS = (w & 4) > 0
+        wallW = (w & 8) > 0
+        stop = [[0] * self.ncell for _ in range(4)]
+        for y in range(n):  # left / right scans
+            last = None
+            for x in range(n - 1, -1, -1):          # right
+                last = x if wallE[y, x] else last
+                stop[3][y * n + x] = y * n + last
+            last = None
+            for x in range(n):                      # left
+                last = x if wallW[y, x] else last
+                stop[2][y * n + x] = y * n + last
+        for x in range(n):  # up / down scans
+            last = None
+            for y in range(n - 1, -1, -1):          # down
+                last = y if wallS[y, x] else last
+                stop[1][y * n + x] = last * n + x
+            last = None
+            for y in range(n):                      # up
+                last = y if wallN[y, x] else last
+                stop[0][y * n + x] = last * n + x
+        self.stop = stop
+
+    # -- primitive ---------------------------------------------------------
+    def slide(self, c: int, d: int, blocker: Optional[int] = None) -> int:
+        """Stop cell of a slide from cell `c` in direction `d` (== c if illegal)."""
+        s = self.stop[d][c]
+        if blocker is None:
+            return s
+        n = self.n
+        x, y = c % n, c // n
+        bx, by = blocker % n, blocker // n
+        sx, sy = s % n, s // n
+        if d == 0:
+            if bx == x and sy <= by < y:
+                return (by + 1) * n + x
+        elif d == 1:
+            if bx == x and y < by <= sy:
+                return (by - 1) * n + x
+        elif d == 2:
+            if by == y and sx <= bx < x:
+                return y * n + bx + 1
+        else:
+            if by == y and x < bx <= sx:
+                return y * n + bx - 1
+        return s
+
+    def beyond(self, c: int, d: int) -> Optional[int]:
+        """Cell one step past `c` in direction `d` (None off the board)."""
+        n = self.n
+        x, y = c % n, c // n
+        dx, dy = DIR_STEPS[d]
+        x, y = x + dx, y + dy
+        if 0 <= x < n and 0 <= y < n:
+            return y * n + x
+        return None
+
+    # -- searches ----------------------------------------------------------
+    def reach(self, src: int, blocker: Optional[int] = None) -> List[int]:
+        """Slide-BFS distances from `src` (list of ncell ints, -1 unreachable)."""
+        dist = [-1] * self.ncell
+        dist[src] = 0
+        frontier = [src]
+        while frontier:
+            nxt = []
+            for c in frontier:
+                dc = dist[c] + 1
+                for d in range(4):
+                    t = self.slide(c, d, blocker)
+                    if t != c and dist[t] < 0:
+                        dist[t] = dc
+                        nxt.append(t)
+            frontier = nxt
+        return dist
+
+
+class RefPhysics(FastPhysics):
+    """Same interface, but every slide goes through `simulate.slide`."""
+
+    def __init__(self, grid_data: Sequence[str], n: Optional[int] = None):
+        super().__init__(grid_data, n)
+        self._sim = _import_simulate()
+        self._wr, self._wd = self._sim.wall_sets(list(grid_data), self.n)
+
+    def slide(self, c: int, d: int, blocker: Optional[int] = None) -> int:
+        n = self.n
+        blk = frozenset() if blocker is None else frozenset({(blocker % n, blocker // n)})
+        x, y = self._sim.slide((c % n, c // n), DIR_NAMES[d], blk, self._wr, self._wd, n)
+        return y * n + x
+
+
+def selftest_physics(boards: Sequence[dict], nboards: int = 2, nblockers: int = 6,
+                     seed: int = 0) -> int:
+    """Assert FastPhysics == simulate.slide over all (cell, dir, blocker)."""
+    rng = np.random.default_rng(seed)
+    checked = 0
+    for rec in boards[:nboards]:
+        n = rec.get("n") or int(round(len(rec["grid_data"]) ** 0.5))
+        fp = FastPhysics(rec["grid_data"], n)
+        rp = RefPhysics(rec["grid_data"], n)
+        blockers: List[Optional[int]] = [None]
+        blockers += [int(v) for v in rng.choice(n * n, size=nblockers, replace=False)]
+        for blk in blockers:
+            for c in range(n * n):
+                for d in range(4):
+                    a = fp.slide(c, d, blk)
+                    b = rp.slide(c, d, blk)
+                    if a != b:
+                        raise AssertionError(
+                            f"slide mismatch env {rec.get('env_id')} cell {c} dir {d} "
+                            f"blocker {blk}: fast={a} ref={b}"
+                        )
+                    checked += 1
+    return checked
+
+
+# --------------------------------------------------------------- plan replay
+
+
+def plan_check(phys: FastPhysics, p1: int, p2: int, T: int, S: int, B: int,
+               d_star: Optional[int] = None) -> dict:
+    """Replay a predicted (S, B) subgoal plan.
+
+    Leg 1  helper p2 -> S by slides, mover frozen at p1.
+    Leg 2  mover p1 -> B with the helper frozen at S, the arriving slide
+           stopped by the helper (the cell beyond B in the slide direction
+           is S).
+    Leg 3  mover B -> T by slides with the helper still at S.
+
+    Returns {valid, optimal, slides, legs}; `optimal` is slides == d_star.
+    """
+    out = {"valid": False, "optimal": False, "slides": None,
+           "legs": [None, None, None]}
+    if not (0 <= S < phys.ncell and 0 <= B < phys.ncell):
+        return out
+    # S is one step beyond B, the mover parks on p1 during leg 1 and must end
+    # on T during leg 3, so none of these coincidences can be replayed.
+    if S == B or S == p1 or S == T:
+        return out
+
+    # leg 1: helper to S (mover parked at p1)
+    d1 = phys.reach(p2, p1)
+    h = d1[S]
+    if h < 0:
+        return out
+    out["legs"][0] = h
+
+    # leg 2: mover to B, last slide stopped by the helper at S
+    dm = phys.reach(p1, S)
+    best = -1
+    for u in range(phys.ncell):
+        du = dm[u]
+        if du < 0:
+            continue
+        if best >= 0 and du + 1 >= best:
+            continue
+        for d in range(4):
+            t = phys.slide(u, d, S)
+            if t != u and t == B and phys.beyond(B, d) == S:
+                best = du + 1
+                break
+    if best < 0:
+        return out
+    out["legs"][1] = best
+
+    # leg 3: mover B -> T, helper still at S
+    d3 = phys.reach(B, S)
+    p = d3[T]
+    if p < 0:
+        return out
+    out["legs"][2] = p
+
+    total = h + best + p
+    out["valid"] = True
+    out["slides"] = total
+    out["optimal"] = bool(d_star is not None and total == int(d_star))
+    return out
+
+
+# ------------------------------------------------------------------ dataset
+
+
+@dataclass
+class Split:
+    name: str
+    wall: np.ndarray                 # [nboards, ncell] int64
+    board_of: np.ndarray             # [N] int64  (index into `wall` / `boards`)
+    marks: np.ndarray                # [N, 3] int64  (p1, p2, T) cell ids
+    cot: np.ndarray                  # [N, 6] int64
+    d_star: np.ndarray               # [N] int64
+    boards: List[dict]               # raw board records, in `wall` order
+    instances: List[dict]            # raw instance records, in row order
+    _phys: Dict[int, FastPhysics] = field(default_factory=dict)
+    physics_cls: type = FastPhysics
+
+    def __len__(self) -> int:
+        return int(self.marks.shape[0])
+
+    @property
+    def nboards(self) -> int:
+        return int(self.wall.shape[0])
+
+    def phys(self, bidx: int) -> FastPhysics:
+        p = self._phys.get(bidx)
+        if p is None:
+            rec = self.boards[bidx]
+            p = self.physics_cls(rec["grid_data"], rec.get("n"))
+            self._phys[bidx] = p
+        return p
+
+    def subsample(self, n: int, seed: int = 0) -> "Split":
+        if n <= 0 or n >= len(self):
+            return self
+        rng = np.random.default_rng(seed)
+        idx = np.sort(rng.choice(len(self), size=n, replace=False))
+        return Split(
+            name=self.name, wall=self.wall, board_of=self.board_of[idx],
+            marks=self.marks[idx], cot=self.cot[idx], d_star=self.d_star[idx],
+            boards=self.boards, instances=[self.instances[i] for i in idx],
+            _phys=self._phys, physics_cls=self.physics_cls,
+        )
+
+
+def encode_instance(grid_data: Sequence[str], robots, target, n: Optional[int] = None
+                    ) -> Tuple[np.ndarray, np.ndarray]:
+    """Rebuild the model input of one instance.
+
+    Returns (wall_ids [ncell] int64, marks [3] int64 = (p1, p2, T) cell ids).
+    `robots` is in slot order ([mover, helper]); coordinates are [x, y].
+    """
+    if n is None:
+        n = int(round(len(grid_data) ** 0.5))
+    wall = wall_ids_from_grid_data(grid_data, n)
+    (mx, my), (hx, hy) = robots[0], robots[1]
+    tx, ty = target
+    marks = np.array([my * n + mx, hy * n + hx, ty * n + tx], dtype=np.int64)
+    return wall, marks
+
+
+def _read_jsonl(path: str) -> List[dict]:
+    out = []
+    with open(path) as fh:
+        for ln, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{path}:{ln}: {e}") from None
+    return out
+
+
+class DelpiData:
+    """Loads a `--data-dir` produced by `datagen delpi-simple`."""
+
+    def __init__(self, data_dir: str, physics_impl: str = "fast", validate: bool = True):
+        self.dir = os.path.abspath(data_dir)
+        bpath = os.path.join(self.dir, "boards.jsonl")
+        ipath = os.path.join(self.dir, "instances.jsonl")
+        for p in (bpath, ipath):
+            if not os.path.exists(p):
+                raise FileNotFoundError(p)
+        self.boards_raw = _read_jsonl(bpath)
+        self.instances_raw = _read_jsonl(ipath)
+        mpath = os.path.join(self.dir, "manifest.json")
+        self.manifest = json.load(open(mpath)) if os.path.exists(mpath) else None
+        if not self.boards_raw:
+            raise ValueError(f"{bpath}: no boards")
+        self.n = int(self.boards_raw[0].get("n") or
+                     round(len(self.boards_raw[0]["grid_data"]) ** 0.5))
+        self.ncell = self.n * self.n
+        self.physics_cls = {"fast": FastPhysics, "ref": RefPhysics}[physics_impl]
+
+        by_env: Dict[int, dict] = {}
+        for rec in self.boards_raw:
+            by_env[int(rec["env_id"])] = rec
+        if len(by_env) != len(self.boards_raw):
+            raise ValueError("duplicate env_id in boards.jsonl")
+
+        # group instances by split, boards by split
+        board_split: Dict[str, List[dict]] = {}
+        for rec in self.boards_raw:
+            board_split.setdefault(rec.get("split", "train"), []).append(rec)
+        inst_split: Dict[str, List[dict]] = {}
+        for rec in self.instances_raw:
+            inst_split.setdefault(rec.get("split", "train"), []).append(rec)
+
+        self.splits: Dict[str, Split] = {}
+        for name, brecs in board_split.items():
+            local = {int(b["env_id"]): i for i, b in enumerate(brecs)}
+            wall = np.stack([wall_ids_from_grid_data(b["grid_data"], b.get("n") or self.n)
+                             for b in brecs]).astype(np.int64)
+            irecs = inst_split.get(name, [])
+            bo = np.zeros(len(irecs), np.int64)
+            marks = np.zeros((len(irecs), 3), np.int64)
+            cot = np.zeros((len(irecs), 6), np.int64)
+            dst = np.zeros(len(irecs), np.int64)
+            nn = self.n
+            for i, r in enumerate(irecs):
+                env = int(r["env_id"])
+                if env not in local:
+                    raise ValueError(f"instance env_id {env} has no board in split {name}")
+                bo[i] = local[env]
+                (mx, my), (hx, hy) = r["robots"][0], r["robots"][1]
+                tx, ty = r["target"]
+                marks[i] = (my * nn + mx, hy * nn + hx, ty * nn + tx)
+                cot[i] = r["cot"]
+                dst[i] = int(r["d_star"])
+            self.splits[name] = Split(
+                name=name, wall=wall, board_of=bo, marks=marks, cot=cot,
+                d_star=dst, boards=brecs, instances=irecs,
+                physics_cls=self.physics_cls,
+            )
+        if validate:
+            self.validate()
+
+    # ------------------------------------------------------------------
+    def validate(self, nmax: int = 100000) -> None:
+        """Structural checks: CoT layout of SPEC §3, marks in range, distinct."""
+        nn = self.n
+        for name, sp in self.splits.items():
+            k = min(len(sp), nmax)
+            if k == 0:
+                continue
+            m, c = sp.marks[:k], sp.cot[:k]
+            if not ((c >= 0).all() and (c < self.ncell).all()):
+                raise ValueError(f"{name}: cot id out of range")
+            if not ((m >= 0).all() and (m < self.ncell).all()):
+                raise ValueError(f"{name}: mark id out of range")
+            bad = np.nonzero((c[:, 0] != m[:, 0]) | (c[:, 4] != m[:, 0]) |
+                             (c[:, 1] != m[:, 2]) | (c[:, 2] != m[:, 1]))[0]
+            if len(bad):
+                i = int(bad[0])
+                raise ValueError(
+                    f"{name}: cot layout != [p1,T,p2,S,p1,B] at row {i}: "
+                    f"cot={c[i].tolist()} marks(p1,p2,T)={m[i].tolist()}")
+            for i in range(k):
+                r = sp.instances[i]
+                if "support" in r:
+                    sx, sy = r["support"]
+                    if sy * nn + sx != int(c[i, 3]):
+                        raise ValueError(f"{name} row {i}: cot[3] != support")
+                if "bottleneck" in r:
+                    bx, by = r["bottleneck"]
+                    if by * nn + bx != int(c[i, 5]):
+                        raise ValueError(f"{name} row {i}: cot[5] != bottleneck")
+
+    def summary(self) -> dict:
+        return {
+            "dir": self.dir, "n": self.n,
+            "splits": {k: {"boards": v.nboards, "instances": len(v)}
+                       for k, v in sorted(self.splits.items())},
+            "manifest": bool(self.manifest),
+        }
+
+
+if __name__ == "__main__":  # tiny CLI: python data.py DIR
+    d = DelpiData(sys.argv[1])
+    print(json.dumps(d.summary(), indent=2))
+    print("wall-id selftest boards:", selftest_wall_ids(d.boards_raw))
+    print("physics selftest slides:", selftest_physics(d.boards_raw))

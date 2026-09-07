@@ -10,3 +10,4 @@ pub mod board;
 pub mod move_oracle;
 pub mod subgoal;
 pub mod io;
+pub mod delpi_simple;
