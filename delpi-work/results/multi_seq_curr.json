@@ -1,0 +1,870 @@
+{
+  "amp_active": false,
+  "args": {
+    "amp": false,
+    "amp_active": false,
+    "basen": 2000,
+    "bs": 128,
+    "ckpt": null,
+    "curriculum": "dstar",
+    "d": 128,
+    "data_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/multi",
+    "device": "auto",
+    "eval_only": false,
+    "evalbs": 256,
+    "evalevery": 2000,
+    "evaln": 2000,
+    "gradclip": 1.0,
+    "heads": 4,
+    "innerT": 4,
+    "innerT_eval": 4,
+    "lr": 0.001,
+    "max_train": 0,
+    "mode": "seq",
+    "no_selftest": false,
+    "no_validate": false,
+    "out_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/multi_seq_curr",
+    "physics_impl": "fast",
+    "physn": 500,
+    "physn_final": 4000,
+    "pretrained": null,
+    "results_dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/results",
+    "seed": 0,
+    "steps": 40000,
+    "tag": "multi_seq_curr",
+    "testn": 0,
+    "warmup": 1000
+  },
+  "baselines": {
+    "blind_geometric": {
+      "acc_B": 0.1335,
+      "acc_S": 0.0785,
+      "coverage": 0.3605,
+      "exact": 0.0785,
+      "n": 2000,
+      "unique": 0.359
+    },
+    "rows": 2000,
+    "sec": 1.8,
+    "train_lookup": {
+      "acc_B": 0.0,
+      "acc_S": 0.0005,
+      "coverage": 0.015,
+      "exact": 0.0,
+      "exact6": 0.0,
+      "n": 2000,
+      "train_keys": 142793,
+      "train_n": 144000
+    }
+  },
+  "best_state_from": null,
+  "best_val_exact6": 0.2345,
+  "ckpt_best": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/multi_seq_curr/best.pt",
+  "ckpt_final": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/multi_seq_curr/final.pt",
+  "curriculum": {
+    "bounds": [
+      6000,
+      14000,
+      24000,
+      40000
+    ],
+    "caps": [
+      4,
+      5,
+      6,
+      8
+    ],
+    "fracs": [
+      0.15,
+      0.2,
+      0.25,
+      0.4
+    ],
+    "kind": "dstar",
+    "pool_rows": [
+      32162,
+      79121,
+      118459,
+      144000
+    ],
+    "rows_above_last_cap": 0,
+    "rows_at_cap": [
+      32162,
+      79121,
+      118459,
+      144000
+    ],
+    "train_d_star_max": 8,
+    "train_d_star_min": 4
+  },
+  "data": {
+    "dir": "/scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/multi",
+    "manifest": true,
+    "n": 16,
+    "splits": {
+      "test": {
+        "boards": 1000,
+        "instances": 8000
+      },
+      "train": {
+        "boards": 18000,
+        "instances": 144000
+      },
+      "val": {
+        "boards": 1000,
+        "instances": 8000
+      }
+    }
+  },
+  "device": "cuda",
+  "git_commit": "51a58ffd52a6652543b0dfc54202173a9e4182d1",
+  "innerT_eval": 4,
+  "innerT_train": 4,
+  "metric_defs": {
+    "acc_B": "free-run CoT token 6 (the bottleneck B) equals the label.",
+    "acc_S": "free-run CoT token 4 (the support S) equals the label.",
+    "acc_tok": "per-position free-run token accuracy over the six CoT ids.",
+    "baselines.blind_geometric": "SPEC \u00a73b helper-blind two-slide solver, ties broken by lowest S'; coverage = rows with >=1 candidate, unique = rows with exactly one.",
+    "baselines.train_lookup": "(p1, p2, T) -> most common cot of the train split; coverage = keyed rows found, exact6/acc_S/acc_B/exact count a miss as wrong.",
+    "by_group": "final test evaluation only: exact6 / acc_S / acc_B and, on the physics-replayed subset, valid / optimal, split by every value of the generator fields d_star, helper_slides, mover_pre, mover_post; a field absent from the records is skipped.",
+    "exact6": "all six free-run predicted CoT ids [p1,T,p2,S,p1,B] equal the labels.",
+    "innerT_eval": "number of weight-tied inner iterations used at EVAL time when it differs from the trained --innerT (--innerT-eval).",
+    "optimal": "SPEC \u00a79: the same replay realizable with total length exactly d*.",
+    "rank_S_mean": "free-run: mean 1-based rank of the true S among all cells at the S step (1 = argmax; `rank_S_median`, `rank_B_mean`, `rank_B_median` are the same statistic for the median / for B).",
+    "top5_B": "free-run: the true bottleneck B is among the top 5 cells of the B step.",
+    "top5_S": "free-run: the true support S is among the 5 highest-scoring cells of the S step's logits (the model's own earlier predictions are fed back).",
+    "valid": "SPEC \u00a79: the predicted (S, B) plan is realizable by a joint search over both robots' moves within d* - leg3 + 2 moves before the CAUSALLY dependent arrival of the mover on B (the walls-only slide from the mover's cell must go further than B), followed by the mover's slide leg from B to T with the helper parked on S -- i.e. playable at most two moves above optimal, NOT unbounded playability."
+  },
+  "mode": "seq",
+  "params": 301056,
+  "pretrained_from": null,
+  "sec_per_step": 0.4381,
+  "selftest": {
+    "physics_slides": 14336,
+    "wall_ids_boards": 3
+  },
+  "step_sec": 17524.7,
+  "steps_run": 40000,
+  "tag": "multi_seq_curr",
+  "test": {
+    "acc_B": 0.2641,
+    "acc_S": 0.2328,
+    "acc_tok": [
+      0.9999,
+      1.0,
+      1.0,
+      0.2328,
+      0.9999,
+      0.2641
+    ],
+    "acc_tok_tf": [
+      0.9999,
+      1.0,
+      1.0,
+      0.2328,
+      1.0,
+      0.8471
+    ],
+    "by_clarity": {
+      "alt_subgoals_dplus1": {
+        "eq0": {
+          "acc_S": 0.2574,
+          "exact6": 0.2435,
+          "n": 4510,
+          "optimal": 0.2437,
+          "phys_n": 2265,
+          "valid": 0.2587
+        },
+        "gt0": {
+          "acc_S": 0.2009,
+          "exact6": 0.1734,
+          "n": 3490,
+          "optimal": 0.17,
+          "phys_n": 1735,
+          "valid": 0.2179
+        }
+      }
+    },
+    "by_group": {
+      "d_star": {
+        "4": {
+          "acc_B": 0.4037,
+          "acc_S": 0.3901,
+          "exact6": 0.3617,
+          "n": 1761,
+          "optimal": 0.3656,
+          "phys_n": 889,
+          "valid": 0.3937
+        },
+        "5": {
+          "acc_B": 0.313,
+          "acc_S": 0.2792,
+          "exact6": 0.2627,
+          "n": 2661,
+          "optimal": 0.268,
+          "phys_n": 1276,
+          "valid": 0.2947
+        },
+        "6": {
+          "acc_B": 0.1775,
+          "acc_S": 0.1381,
+          "exact6": 0.1145,
+          "n": 2158,
+          "optimal": 0.1156,
+          "phys_n": 1107,
+          "valid": 0.1436
+        },
+        "7": {
+          "acc_B": 0.1576,
+          "acc_S": 0.109,
+          "exact6": 0.1014,
+          "n": 1174,
+          "optimal": 0.0871,
+          "phys_n": 597,
+          "valid": 0.129
+        },
+        "8": {
+          "acc_B": 0.0041,
+          "acc_S": 0.0244,
+          "exact6": 0.0041,
+          "n": 246,
+          "optimal": 0.0,
+          "phys_n": 131,
+          "valid": 0.0153
+        }
+      },
+      "helper_slides": {
+        "1": {
+          "acc_B": 0.3326,
+          "acc_S": 0.3461,
+          "exact6": 0.3086,
+          "n": 3470,
+          "optimal": 0.3253,
+          "phys_n": 1694,
+          "valid": 0.3477
+        },
+        "2": {
+          "acc_B": 0.21,
+          "acc_S": 0.1458,
+          "exact6": 0.1412,
+          "n": 2648,
+          "optimal": 0.1368,
+          "phys_n": 1316,
+          "valid": 0.1733
+        },
+        "3": {
+          "acc_B": 0.2141,
+          "acc_S": 0.1461,
+          "exact6": 0.1371,
+          "n": 1882,
+          "optimal": 0.1172,
+          "phys_n": 990,
+          "valid": 0.1485
+        }
+      },
+      "mover_post": {
+        "1": {
+          "acc_B": 0.399,
+          "acc_S": 0.3236,
+          "exact6": 0.3161,
+          "n": 4840,
+          "optimal": 0.3158,
+          "phys_n": 2419,
+          "valid": 0.3464
+        },
+        "2": {
+          "acc_B": 0.0576,
+          "acc_S": 0.0937,
+          "exact6": 0.0547,
+          "n": 3160,
+          "optimal": 0.0525,
+          "phys_n": 1581,
+          "valid": 0.0797
+        }
+      },
+      "mover_pre": {
+        "0": {
+          "acc_B": 0.2023,
+          "acc_S": 0.198,
+          "exact6": 0.1675,
+          "n": 1379,
+          "optimal": 0.1488,
+          "phys_n": 692,
+          "valid": 0.1806
+        },
+        "1": {
+          "acc_B": 0.2825,
+          "acc_S": 0.2405,
+          "exact6": 0.2252,
+          "n": 3331,
+          "optimal": 0.2263,
+          "phys_n": 1688,
+          "valid": 0.2541
+        },
+        "2": {
+          "acc_B": 0.2714,
+          "acc_S": 0.2395,
+          "exact6": 0.2195,
+          "n": 3290,
+          "optimal": 0.2235,
+          "phys_n": 1620,
+          "valid": 0.2531
+        }
+      }
+    },
+    "exact6": 0.2129,
+    "exact6_tf": 0.2129,
+    "n": 8000,
+    "optimal": 0.2117,
+    "phys_n": 4000,
+    "rank_B_mean": 42.0556,
+    "rank_B_median": 14.0,
+    "rank_S_mean": 24.4521,
+    "rank_S_median": 6.0,
+    "top5_B": 0.3681,
+    "top5_S": 0.4846,
+    "valid": 0.241
+  },
+  "test_final_weights": {
+    "acc_B": 0.2609,
+    "acc_S": 0.236,
+    "acc_tok": [
+      1.0,
+      0.9999,
+      0.9999,
+      0.236,
+      1.0,
+      0.2609
+    ],
+    "acc_tok_tf": [
+      1.0,
+      0.9999,
+      0.9999,
+      0.2359,
+      0.9998,
+      0.8394
+    ],
+    "by_clarity": {
+      "alt_subgoals_dplus1": {
+        "eq0": {
+          "acc_S": 0.267,
+          "exact6": 0.2492,
+          "n": 4510,
+          "optimal": 0.2552,
+          "phys_n": 2265,
+          "valid": 0.2693
+        },
+        "gt0": {
+          "acc_S": 0.196,
+          "exact6": 0.1685,
+          "n": 3490,
+          "optimal": 0.1769,
+          "phys_n": 1735,
+          "valid": 0.2225
+        }
+      }
+    },
+    "by_group": {
+      "d_star": {
+        "4": {
+          "acc_B": 0.3901,
+          "acc_S": 0.385,
+          "exact6": 0.3538,
+          "n": 1761,
+          "optimal": 0.3611,
+          "phys_n": 889,
+          "valid": 0.3858
+        },
+        "5": {
+          "acc_B": 0.313,
+          "acc_S": 0.286,
+          "exact6": 0.2646,
+          "n": 2661,
+          "optimal": 0.2782,
+          "phys_n": 1276,
+          "valid": 0.3009
+        },
+        "6": {
+          "acc_B": 0.1807,
+          "acc_S": 0.1455,
+          "exact6": 0.1242,
+          "n": 2158,
+          "optimal": 0.1364,
+          "phys_n": 1107,
+          "valid": 0.168
+        },
+        "7": {
+          "acc_B": 0.1499,
+          "acc_S": 0.1124,
+          "exact6": 0.0997,
+          "n": 1174,
+          "optimal": 0.0972,
+          "phys_n": 597,
+          "valid": 0.1323
+        },
+        "8": {
+          "acc_B": 0.0041,
+          "acc_S": 0.0122,
+          "exact6": 0.0,
+          "n": 246,
+          "optimal": 0.0,
+          "phys_n": 131,
+          "valid": 0.0305
+        }
+      },
+      "helper_slides": {
+        "1": {
+          "acc_B": 0.3248,
+          "acc_S": 0.3421,
+          "exact6": 0.302,
+          "n": 3470,
+          "optimal": 0.3182,
+          "phys_n": 1694,
+          "valid": 0.3394
+        },
+        "2": {
+          "acc_B": 0.2107,
+          "acc_S": 0.1575,
+          "exact6": 0.1507,
+          "n": 2648,
+          "optimal": 0.1573,
+          "phys_n": 1316,
+          "valid": 0.1869
+        },
+        "3": {
+          "acc_B": 0.2136,
+          "acc_S": 0.1509,
+          "exact6": 0.1408,
+          "n": 1882,
+          "optimal": 0.1404,
+          "phys_n": 990,
+          "valid": 0.1768
+        }
+      },
+      "mover_post": {
+        "1": {
+          "acc_B": 0.3909,
+          "acc_S": 0.3281,
+          "exact6": 0.3157,
+          "n": 4840,
+          "optimal": 0.3295,
+          "phys_n": 2419,
+          "valid": 0.3555
+        },
+        "2": {
+          "acc_B": 0.0617,
+          "acc_S": 0.0949,
+          "exact6": 0.0582,
+          "n": 3160,
+          "optimal": 0.0557,
+          "phys_n": 1581,
+          "valid": 0.086
+        }
+      },
+      "mover_pre": {
+        "0": {
+          "acc_B": 0.2059,
+          "acc_S": 0.2023,
+          "exact6": 0.1711,
+          "n": 1379,
+          "optimal": 0.1691,
+          "phys_n": 692,
+          "valid": 0.2038
+        },
+        "1": {
+          "acc_B": 0.2795,
+          "acc_S": 0.2456,
+          "exact6": 0.2288,
+          "n": 3331,
+          "optimal": 0.2328,
+          "phys_n": 1688,
+          "valid": 0.2589
+        },
+        "2": {
+          "acc_B": 0.265,
+          "acc_S": 0.2404,
+          "exact6": 0.217,
+          "n": 3290,
+          "optimal": 0.2315,
+          "phys_n": 1620,
+          "valid": 0.258
+        }
+      }
+    },
+    "exact6": 0.214,
+    "exact6_tf": 0.214,
+    "n": 8000,
+    "optimal": 0.2213,
+    "phys_n": 4000,
+    "rank_B_mean": 42.7572,
+    "rank_B_median": 15.0,
+    "rank_S_mean": 24.4655,
+    "rank_S_median": 6.0,
+    "top5_B": 0.3611,
+    "top5_S": 0.4786,
+    "valid": 0.249
+  },
+  "train_sec": 17572.7,
+  "val_history": [
+    {
+      "acc_B": 0.1295,
+      "acc_S": 0.1335,
+      "acc_tok": [
+        0.9995,
+        1.0,
+        0.9995,
+        0.1335,
+        0.9995,
+        0.1295
+      ],
+      "exact6": 0.1,
+      "n": 2000,
+      "optimal": 0.102,
+      "phys_n": 500,
+      "step": 2000,
+      "valid": 0.116
+    },
+    {
+      "acc_B": 0.1465,
+      "acc_S": 0.142,
+      "acc_tok": [
+        1.0,
+        0.9995,
+        0.9995,
+        0.142,
+        1.0,
+        0.1465
+      ],
+      "exact6": 0.1155,
+      "n": 2000,
+      "optimal": 0.112,
+      "phys_n": 500,
+      "step": 4000,
+      "valid": 0.124
+    },
+    {
+      "acc_B": 0.147,
+      "acc_S": 0.137,
+      "acc_tok": [
+        0.9995,
+        0.9995,
+        0.999,
+        0.137,
+        0.9995,
+        0.147
+      ],
+      "exact6": 0.114,
+      "n": 2000,
+      "optimal": 0.124,
+      "phys_n": 500,
+      "step": 6000,
+      "valid": 0.136
+    },
+    {
+      "acc_B": 0.2205,
+      "acc_S": 0.198,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.198,
+        1.0,
+        0.2205
+      ],
+      "exact6": 0.1775,
+      "n": 2000,
+      "optimal": 0.188,
+      "phys_n": 500,
+      "step": 8000,
+      "valid": 0.206
+    },
+    {
+      "acc_B": 0.21,
+      "acc_S": 0.1825,
+      "acc_tok": [
+        1.0,
+        0.9995,
+        0.9995,
+        0.1825,
+        1.0,
+        0.21
+      ],
+      "exact6": 0.163,
+      "n": 2000,
+      "optimal": 0.158,
+      "phys_n": 500,
+      "step": 10000,
+      "valid": 0.172
+    },
+    {
+      "acc_B": 0.214,
+      "acc_S": 0.192,
+      "acc_tok": [
+        1.0,
+        1.0,
+        0.9995,
+        0.192,
+        1.0,
+        0.214
+      ],
+      "exact6": 0.17,
+      "n": 2000,
+      "optimal": 0.16,
+      "phys_n": 500,
+      "step": 12000,
+      "valid": 0.18
+    },
+    {
+      "acc_B": 0.215,
+      "acc_S": 0.189,
+      "acc_tok": [
+        0.9995,
+        0.9995,
+        0.998,
+        0.189,
+        0.9995,
+        0.215
+      ],
+      "exact6": 0.1705,
+      "n": 2000,
+      "optimal": 0.172,
+      "phys_n": 500,
+      "step": 14000,
+      "valid": 0.19
+    },
+    {
+      "acc_B": 0.235,
+      "acc_S": 0.2115,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.2115,
+        1.0,
+        0.235
+      ],
+      "exact6": 0.1925,
+      "n": 2000,
+      "optimal": 0.19,
+      "phys_n": 500,
+      "step": 16000,
+      "valid": 0.206
+    },
+    {
+      "acc_B": 0.2285,
+      "acc_S": 0.209,
+      "acc_tok": [
+        0.9995,
+        1.0,
+        1.0,
+        0.209,
+        0.9995,
+        0.2285
+      ],
+      "exact6": 0.1915,
+      "n": 2000,
+      "optimal": 0.194,
+      "phys_n": 500,
+      "step": 18000,
+      "valid": 0.212
+    },
+    {
+      "acc_B": 0.234,
+      "acc_S": 0.2165,
+      "acc_tok": [
+        0.9995,
+        0.9995,
+        1.0,
+        0.2165,
+        0.9995,
+        0.234
+      ],
+      "exact6": 0.1985,
+      "n": 2000,
+      "optimal": 0.202,
+      "phys_n": 500,
+      "step": 20000,
+      "valid": 0.226
+    },
+    {
+      "acc_B": 0.239,
+      "acc_S": 0.216,
+      "acc_tok": [
+        1.0,
+        1.0,
+        0.999,
+        0.216,
+        1.0,
+        0.239
+      ],
+      "exact6": 0.1995,
+      "n": 2000,
+      "optimal": 0.192,
+      "phys_n": 500,
+      "step": 22000,
+      "valid": 0.2
+    },
+    {
+      "acc_B": 0.2425,
+      "acc_S": 0.225,
+      "acc_tok": [
+        0.9995,
+        1.0,
+        1.0,
+        0.225,
+        0.9995,
+        0.2425
+      ],
+      "exact6": 0.2055,
+      "n": 2000,
+      "optimal": 0.198,
+      "phys_n": 500,
+      "step": 24000,
+      "valid": 0.222
+    },
+    {
+      "acc_B": 0.2655,
+      "acc_S": 0.239,
+      "acc_tok": [
+        0.9995,
+        1.0,
+        1.0,
+        0.239,
+        0.9995,
+        0.2655
+      ],
+      "exact6": 0.219,
+      "n": 2000,
+      "optimal": 0.2,
+      "phys_n": 500,
+      "step": 26000,
+      "valid": 0.23
+    },
+    {
+      "acc_B": 0.26,
+      "acc_S": 0.23,
+      "acc_tok": [
+        1.0,
+        1.0,
+        0.9995,
+        0.23,
+        1.0,
+        0.26
+      ],
+      "exact6": 0.211,
+      "n": 2000,
+      "optimal": 0.196,
+      "phys_n": 500,
+      "step": 28000,
+      "valid": 0.22
+    },
+    {
+      "acc_B": 0.257,
+      "acc_S": 0.237,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.237,
+        1.0,
+        0.257
+      ],
+      "exact6": 0.2185,
+      "n": 2000,
+      "optimal": 0.246,
+      "phys_n": 500,
+      "step": 30000,
+      "valid": 0.272
+    },
+    {
+      "acc_B": 0.2695,
+      "acc_S": 0.2325,
+      "acc_tok": [
+        0.9995,
+        0.9995,
+        1.0,
+        0.2325,
+        0.9995,
+        0.2695
+      ],
+      "exact6": 0.2155,
+      "n": 2000,
+      "optimal": 0.22,
+      "phys_n": 500,
+      "step": 32000,
+      "valid": 0.24
+    },
+    {
+      "acc_B": 0.259,
+      "acc_S": 0.233,
+      "acc_tok": [
+        0.9995,
+        1.0,
+        1.0,
+        0.233,
+        0.9995,
+        0.259
+      ],
+      "exact6": 0.214,
+      "n": 2000,
+      "optimal": 0.206,
+      "phys_n": 500,
+      "step": 34000,
+      "valid": 0.234
+    },
+    {
+      "acc_B": 0.257,
+      "acc_S": 0.238,
+      "acc_tok": [
+        1.0,
+        1.0,
+        1.0,
+        0.238,
+        1.0,
+        0.257
+      ],
+      "exact6": 0.2145,
+      "n": 2000,
+      "optimal": 0.222,
+      "phys_n": 500,
+      "step": 36000,
+      "valid": 0.248
+    },
+    {
+      "acc_B": 0.277,
+      "acc_S": 0.256,
+      "acc_tok": [
+        1.0,
+        1.0,
+        0.9995,
+        0.256,
+        1.0,
+        0.277
+      ],
+      "exact6": 0.2345,
+      "n": 2000,
+      "optimal": 0.242,
+      "phys_n": 500,
+      "step": 38000,
+      "valid": 0.274
+    },
+    {
+      "acc_B": 0.2605,
+      "acc_S": 0.2395,
+      "acc_tok": [
+        0.9995,
+        1.0,
+        0.9995,
+        0.2395,
+        0.9995,
+        0.2605
+      ],
+      "exact6": 0.219,
+      "n": 2000,
+      "optimal": 0.226,
+      "phys_n": 500,
+      "step": 40000,
+      "valid": 0.252
+    }
+  ]
+}

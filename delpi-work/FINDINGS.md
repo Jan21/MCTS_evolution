@@ -283,3 +283,31 @@ cancelled before starting and resubmitted with `--amp` and 60k steps
 (projected 8.8 h each, 1.1 nh): **5004416 multi_seq_T8_amp**,
 **5004417 multi_seq_T8_curr_amp**. Jobs 5004395 (curriculum) and 5004396
 (init from simple) are unchanged.
+
+## 8. Multi-tier campaign, first two runs (2026-09-08 morning; jobs 5004395, 5004396)
+
+Same protocol as entry 6 (multi tier, 40k steps, 4.9 h = 0.61 nh each,
+test = 8,000 instances on 1,000 unseen boards, free-run). Results
+`results/multi_seq_curr.json`, `results/multi_seq_pre_simple.json`.
+
+| run | job | change vs baseline | exact-6 | acc S | plan optimal | top-5 S | exact-6 by d* 4/5/6/7/8 |
+|---|---|---|---|---|---|---|---|
+| multi_seq_s0 | 4997810 | baseline (entry 6) | 0.2985 | 0.3255 | 0.3075 | n/a | n/a |
+| multi_seq_curr | 5004395 | d*-curriculum 4/5/6/8 over 15/20/25/40% of steps | 0.2129 | 0.2328 | 0.2117 | 0.4846 | 0.362 / 0.263 / 0.115 / 0.101 / 0.004 |
+| multi_seq_pre_simple | 5004396 | weights initialised from simple_seq_s0 | 0.4208 | 0.4425 | 0.4133 | 0.747 | 0.593 / 0.504 / 0.308 / 0.253 / 0.073 |
+
+Validation exact-6 by step — curriculum: 2k 0.100, 10k 0.163, 18k 0.192,
+26k 0.219, 34k 0.214, best 0.2345; init from simple: 2k 0.188, 10k 0.229,
+18k 0.288, 26k 0.385, 34k 0.427, best 0.430 at 40k and still rising.
+
+Reading. The d*-curriculum HURT (-8.6 points; every d* bucket worse), so
+ordering rows by plan length does not transfer here — the last, full-data
+stage had only 40% of the budget and the early stages did not produce a
+better starting point. Initialising from the simple-tier model is the first
+clear win: +12.2 points exact-6, the true S in the top 5 on 74.7% of test
+rows (median rank 2), gains at every d* (4: 0.593 vs 0.459; 8: 0.073 vs
+0.043), and the curve had not flattened. Follow-ups submitted: 5011273
+`multi_seq_pre_simple_80k` (resume the same run for 40k more steps, 0.6 nh)
+and 5011274 `multi_seq_pre_T8_amp` (simple init + 8 inner iterations + bf16,
+60k steps, 1.1 nh). The two innerT-8 runs of entry 7 (5004416/5004417) are
+still waiting in the qgpu queue.
