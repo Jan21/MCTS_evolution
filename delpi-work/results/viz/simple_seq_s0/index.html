@@ -3,11 +3,10 @@
 <style>body{font-family:system-ui,sans-serif;margin:20px;max-width:1800px}img{max-width:100%;border:1px solid #ccc}pre{background:#f6f6f6;padding:10px;overflow-x:auto;font-size:12px}h2{margin-top:34px}</style>
 <h1>delpi CoT visualisation — simple_seq_s0</h1>
 <pre>delpi visualise — simple_seq_s0
-checkpoint : data/ckpt/simple_seq_s0/best.pt (step 40000, best_val exact6 0.989)
+checkpoint : /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/simple_seq_s0/best.pt (step 40000, best_val exact6 0.989)
 model args : {&quot;mode&quot;: &quot;seq&quot;, &quot;d&quot;: 128, &quot;heads&quot;: 4, &quot;innerT&quot;: 4}
 data-dir   : /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/simple  split test (8000 instances, 1000 boards)
-cli        : --n 4 --seed 0 --pick mixed --pool 800 --device cpu
-pool       : {&quot;pool&quot;: 800, &quot;exact6&quot;: 0.99, &quot;correct&quot;: 792, &quot;wrong&quot;: 8, &quot;sec&quot;: 42.2}  (free-run exact-6 on the seeded pool)
+cli        : --n 6 --seed 0 --pick mixed --pool 800 --device cpu --ids 5045,5380,7891,7975
 free-run argmaxes cross-checked against cot_rr.predict: OK (4 rows)
 
    row    env  d*  exact6   S   B     plan slides  alt blind  p(trueS)  rk  p(trueB)  rk
@@ -18,13 +17,13 @@ free-run argmaxes cross-checked against cot_rr.predict: OK (4 rows)
 
 exact-6 among the 4 shown: 2/4; plan optimal 2, valid 0, invalid 2
 traced replay agrees with data.plan_check on all shown rows: True
-files: 4 PNG + TXT, index.html, summary.txt in results/viz/simple_seq_s0
-elapsed 56.3s
+files: 4 PNG + TXT, index.html, summary.txt in /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/results/viz/simple_seq_s0
+elapsed 22.6s
 </pre>
 <h2>row 5045 (env 19630) — WRONG — plan INVALID</h2>
 <img src='simple_seq_s0_row5045.png' alt='row 5045'>
 <pre># simple_seq_s0  row 5045  split test  env 19630
-checkpoint: data/ckpt/simple_seq_s0/best.pt
+checkpoint: /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/simple_seq_s0/best.pt
 exact-6: WRONG
 
 ## instance record (instances.jsonl)
@@ -64,7 +63,7 @@ predicted plan: S&#x27; 182 (6,11)  B&#x27; 54 (6,3)
 <h2>row 5380 (env 19672) — WRONG — plan INVALID</h2>
 <img src='simple_seq_s0_row5380.png' alt='row 5380'>
 <pre># simple_seq_s0  row 5380  split test  env 19672
-checkpoint: data/ckpt/simple_seq_s0/best.pt
+checkpoint: /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/simple_seq_s0/best.pt
 exact-6: WRONG
 
 ## instance record (instances.jsonl)
@@ -104,7 +103,7 @@ predicted plan: S&#x27; 201 (9,12)  B&#x27; 185 (9,11)
 <h2>row 7891 (env 19986) — CORRECT — plan OPTIMAL</h2>
 <img src='simple_seq_s0_row7891.png' alt='row 7891'>
 <pre># simple_seq_s0  row 7891  split test  env 19986
-checkpoint: data/ckpt/simple_seq_s0/best.pt
+checkpoint: /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/simple_seq_s0/best.pt
 exact-6: CORRECT
 
 ## instance record (instances.jsonl)
@@ -147,7 +146,7 @@ predicted plan: S&#x27; 64 (0,4)  B&#x27; 80 (0,5)
 <h2>row 7975 (env 19996) — CORRECT — plan OPTIMAL</h2>
 <img src='simple_seq_s0_row7975.png' alt='row 7975'>
 <pre># simple_seq_s0  row 7975  split test  env 19996
-checkpoint: data/ckpt/simple_seq_s0/best.pt
+checkpoint: /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/simple_seq_s0/best.pt
 exact-6: CORRECT
 
 ## instance record (instances.jsonl)

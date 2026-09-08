@@ -1,9 +1,8 @@
 delpi visualise — simple_seq_s0
-checkpoint : data/ckpt/simple_seq_s0/best.pt (step 40000, best_val exact6 0.989)
+checkpoint : /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/ckpt/simple_seq_s0/best.pt (step 40000, best_val exact6 0.989)
 model args : {"mode": "seq", "d": 128, "heads": 4, "innerT": 4}
 data-dir   : /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/data/simple  split test (8000 instances, 1000 boards)
-cli        : --n 4 --seed 0 --pick mixed --pool 800 --device cpu
-pool       : {"pool": 800, "exact6": 0.99, "correct": 792, "wrong": 8, "sec": 42.2}  (free-run exact-6 on the seeded pool)
+cli        : --n 6 --seed 0 --pick mixed --pool 800 --device cpu --ids 5045,5380,7891,7975
 free-run argmaxes cross-checked against cot_rr.predict: OK (4 rows)
 
    row    env  d*  exact6   S   B     plan slides  alt blind  p(trueS)  rk  p(trueB)  rk
@@ -14,5 +13,5 @@ free-run argmaxes cross-checked against cot_rr.predict: OK (4 rows)
 
 exact-6 among the 4 shown: 2/4; plan optimal 2, valid 0, invalid 2
 traced replay agrees with data.plan_check on all shown rows: True
-files: 4 PNG + TXT, index.html, summary.txt in results/viz/simple_seq_s0
-elapsed 56.3s
+files: 4 PNG + TXT, index.html, summary.txt in /scratch/project/open-37-42/petrhyner/MCTS_evolution/delpi-work/results/viz/simple_seq_s0
+elapsed 22.6s

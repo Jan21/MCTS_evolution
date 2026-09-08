@@ -12,14 +12,18 @@ cross-checked against the traced replay drawn in panel 7).
 
 Output per instance (in --out):
 
-  <tag>_row<r>.png   8 panels: 0 = the model input board (walls from the
-                     wall-config ids the model receives, marks M/H/T, faint
-                     cell ids); 1..6 = one per CoT step with the softmax as a
-                     log-scale heat map, the predicted cell outlined orange
-                     and the true cell outlined green; 7 = the plan (true
-                     `moves` replayed with data.FastPhysics as solid arrows,
-                     the predicted (S, B) plan replayed with data.plan_check /
-                     the traced joint search as dashed arrows).
+  <tag>_row<r>.png   2 x 4 panels (>= 5.5 in each, dpi 150): panel 1 = the
+                     model input board (walls from the wall-config ids the
+                     model receives; mover = red circle M, helper = blue
+                     circle H, target = green square T); panels 2..7 = one per
+                     CoT step with the softmax as a log-scale heat map
+                     (1e-3..1, white below), the predicted cell as an orange
+                     diamond and the true cell as a green ring; panel 8 = the
+                     plan (true `moves` replayed with data.FastPhysics as
+                     numbered solid arrows, the predicted (S, B) plan replayed
+                     with data.plan_check / the traced joint search as dashed
+                     orange arrows).  A legend strip and one shared colourbar
+                     run along the bottom.
   <tag>_row<r>.txt   the instance record, the six predictions vs truth and the
                      per-step top-5 cells with probabilities.
   index.html         all PNGs with their text blocks (local file, not published)
@@ -38,6 +42,7 @@ import html
 import json
 import os
 import sys
+import textwrap
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -49,7 +54,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt                     # noqa: E402
 from matplotlib.collections import LineCollection   # noqa: E402
 from matplotlib.colors import LogNorm               # noqa: E402
-from matplotlib.patches import Rectangle            # noqa: E402
+from matplotlib.lines import Line2D                 # noqa: E402
+from matplotlib.patches import (Circle, Polygon,    # noqa: E402
+                                Rectangle)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import data as ddata      # noqa: E402
@@ -63,8 +70,22 @@ ROLE_NAMES = ("mover start", "target", "helper start", "support S",
 ROLE_SHORT = ("mover start", "mover->T", "helper start", "helper->S",
               "mover start", "mover->B")
 MOVER_C, HELPER_C, TARGET_C = "#d62728", "#1f77b4", "#2ca02c"
-PRED_C = "#ff7f0e"
-HEAT_FLOOR = 1e-4          # log colour / alpha floor of the softmax heat map
+PRED_C = "#ff8c00"          # predicted cell: filled orange diamond
+TRUE_C = "#0a8f3c"          # true cell: thick green ring
+WALL_C = "black"
+GRID_C = "#d9d9d9"
+HEAT_CMAP = "magma_r"
+HEAT_FLOOR = 1e-3          # log colour floor of the softmax heat map (white below)
+
+# what each CoT step emits, in plain words (panel title line 1)
+STEP_WHAT = ("mover start (copy)",
+             "target (copy)",
+             "helper start (copy)",
+             "support cell S: where the helper must park",
+             "mover start (copy)",
+             "bottleneck B: where the mover stops")
+# one-letter name of each emitted id, used for the "fed: ..." prefix
+FED_LABEL = ("M", "T", "H", "S", "M", "B")
 
 
 # ------------------------------------------------------------------ helpers
@@ -88,19 +109,36 @@ def parse_ids(s: Optional[str]) -> Optional[List[int]]:
 # --------------------------------------------------------- board rendering
 
 
-def draw_board(ax, wall: np.ndarray, n: int, cell_ids: bool = False,
-               lw: float = 2.2) -> None:
-    """Walls (thick segments on the sides encoded by the bits N/E/S/W) + grid."""
-    ax.set_xlim(-0.18, n + 0.18)
-    ax.set_ylim(n + 0.18, -0.18)            # cell (x, y): y grows downwards
+def draw_board(ax, wall: np.ndarray, n: int, lw: float = 4.0,
+               ticks: bool = True) -> None:
+    """White cells, thin grey grid, thick black wall segments, thick border.
+
+    Ticks: column x = 0..n-1 along the TOP, row y = 0..n-1 down the LEFT
+    (row 0 at the top, as in the data).  No per-cell ids anywhere.
+    """
+    ax.set_xlim(-0.03, n + 0.03)
+    ax.set_ylim(n + 0.03, -0.03)            # cell (x, y): y grows downwards
     ax.set_aspect("equal")
-    ax.set_xticks([])
-    ax.set_yticks([])
+    ax.set_facecolor("white")
     for sp in ax.spines.values():
         sp.set_visible(False)
+    if ticks:
+        ax.set_xticks(np.arange(n) + 0.5)
+        ax.set_xticklabels([str(i) for i in range(n)], fontsize=8.0,
+                           color="#666666")
+        ax.set_yticks(np.arange(n) + 0.5)
+        ax.set_yticklabels([str(i) for i in range(n)], fontsize=8.0,
+                           color="#666666")
+        ax.xaxis.set_ticks_position("top")
+        ax.xaxis.set_label_position("top")
+        ax.yaxis.set_ticks_position("left")
+        ax.tick_params(axis="both", length=0, pad=3)
+    else:
+        ax.set_xticks([])
+        ax.set_yticks([])
     thin = [[(x, 0), (x, n)] for x in range(n + 1)]
     thin += [[(0, y), (n, y)] for y in range(n + 1)]
-    ax.add_collection(LineCollection(thin, colors="#cccccc", linewidths=0.4,
+    ax.add_collection(LineCollection(thin, colors=GRID_C, linewidths=0.6,
                                      zorder=1))
     segs = []
     for cid in range(n * n):
@@ -114,50 +152,152 @@ def draw_board(ax, wall: np.ndarray, n: int, cell_ids: bool = False,
             segs.append([(x, y + 1), (x + 1, y + 1)])  # S
         if w & 8:
             segs.append([(x, y), (x, y + 1)])          # W
-    ax.add_collection(LineCollection(segs, colors="black", linewidths=lw,
-                                     zorder=6))
-    if cell_ids:
-        for cid in range(n * n):
-            x, y = xy(cid, n)
-            ax.text(x + 0.5, y + 0.86, str(cid), ha="center", va="center",
-                    fontsize=3.0, color="#9a9a9a", zorder=2)
+    ax.add_collection(LineCollection(segs, colors=WALL_C, linewidths=lw,
+                                     capstyle="projecting", zorder=6))
+    ax.add_patch(Rectangle((0, 0), n, n, fill=False, edgecolor=WALL_C,
+                           linewidth=lw + 1.5, zorder=7))
 
 
-def draw_marks(ax, p1: int, p2: int, T: int, n: int, letters: bool = True,
-               alpha: float = 0.5, fs: float = 7.0) -> None:
-    for cid, col, ch in ((T, TARGET_C, "T"), (p2, HELPER_C, "H"),
-                         (p1, MOVER_C, "M")):
+def draw_actors(ax, p1: int, p2: int, T: int, n: int, alpha: float = 1.0,
+                fs: float = 15.0) -> None:
+    """Mover = red circle "M", helper = blue circle "H", target = green square "T".
+
+    Shapes, not cell fills, so nothing here can be mistaken for a wall or a
+    cell border.  Drawn on every panel; faintly (alpha) over the heat maps.
+    """
+    tx, ty = xy(T, n)
+    ax.add_patch(Rectangle((tx + 0.15, ty + 0.15), 0.70, 0.70,
+                           facecolor=TARGET_C, edgecolor="black", linewidth=1.0,
+                           alpha=alpha, zorder=4))
+    ax.text(tx + 0.5, ty + 0.5, "T", ha="center", va="center", fontsize=fs,
+            fontweight="bold", color="white", alpha=min(1.0, alpha + 0.25),
+            zorder=5)
+    for cid, col, ch in ((p2, HELPER_C, "H"), (p1, MOVER_C, "M")):
         x, y = xy(cid, n)
-        ax.add_patch(Rectangle((x, y), 1, 1, facecolor=col, alpha=alpha,
-                               edgecolor="none", zorder=3))
-        if letters:
-            ax.text(x + 0.5, y + 0.45, ch, ha="center", va="center",
-                    fontsize=fs, fontweight="bold", color="black", zorder=7)
+        ax.add_patch(Circle((x + 0.5, y + 0.5), 0.38, facecolor=col,
+                            edgecolor="black", linewidth=1.0, alpha=alpha,
+                            zorder=4))
+        ax.text(x + 0.5, y + 0.5, ch, ha="center", va="center", fontsize=fs,
+                fontweight="bold", color="white",
+                alpha=min(1.0, alpha + 0.25), zorder=5)
 
 
-def outline(ax, cid: int, n: int, color: str, lw: float, inset: float = 0.0,
-            ls: str = "-") -> None:
+def mark_pred(ax, cid: int, n: int, r: float = 0.33, lw: float = 1.8) -> None:
+    """The model's predicted cell: a big filled orange diamond, black edge."""
     x, y = xy(cid, n)
-    ax.add_patch(Rectangle((x + inset, y + inset), 1 - 2 * inset, 1 - 2 * inset,
-                           fill=False, edgecolor=color, linewidth=lw,
-                           linestyle=ls, zorder=8))
+    cx, cy = x + 0.5, y + 0.5
+    ax.add_patch(Polygon([[cx, cy - r], [cx + r, cy], [cx, cy + r],
+                          [cx - r, cy]], closed=True, facecolor=PRED_C,
+                         edgecolor="black", linewidth=lw, zorder=10))
+
+
+def mark_true(ax, cid: int, n: int, r: float = 0.45, lw: float = 3.5) -> None:
+    """The true cell: a thick green ring (a prediction that hits sits inside)."""
+    x, y = xy(cid, n)
+    ax.add_patch(Circle((x + 0.5, y + 0.5), r, fill=False, edgecolor=TRUE_C,
+                        linewidth=lw, zorder=9))
+
+
+def corner_box(ax, text: str, fs: float = 10.5) -> None:
+    """Small text box in the panel's lower-left corner (the top-3 cell list)."""
+    ax.text(0.012, 0.012, text, transform=ax.transAxes, ha="left", va="bottom",
+            fontsize=fs, color="#111111", zorder=12,
+            bbox=dict(boxstyle="round,pad=0.32", fc="white", ec="#8a8a8a",
+                      lw=0.8, alpha=0.92))
+
+
+def top_cells(p: np.ndarray, n: int, k: int = 3) -> str:
+    """The k most likely cells, dropping anything under the heat floor."""
+    idx = [int(i) for i in np.argsort(-p)[:k] if float(p[i]) >= HEAT_FLOOR]
+    if not idx:
+        idx = [int(np.argmax(p))]
+    def _p(v: float) -> str:
+        return f"{v:.2f}" if v >= 0.01 else f"{v:.3f}"
+    return "top cells:  " + "   ".join(
+        f"{_p(float(p[i]))} ({xy(i, n)[0]},{xy(i, n)[1]})" for i in idx)
+
+
+def cell_label(ax, cid: int, n: int, text: str, color: str,
+               where: str = "bl") -> None:
+    """A short bold label in a corner of a cell (S / B on the plan panel)."""
+    x, y = xy(cid, n)
+    if where == "bl":
+        px, py, ha, va = x + 0.05, y + 0.95, "left", "bottom"
+    else:
+        px, py, ha, va = x + 0.95, y + 0.05, "right", "top"
+    ax.text(px, py, text, ha=ha, va=va, fontsize=10.5, fontweight="bold",
+            color=color, zorder=13,
+            bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none",
+                      alpha=0.85))
+
+
+def wrap_title(line: str, width: int = 62) -> str:
+    """Pack a ' | '-separated title line into as few <=width lines as possible."""
+    if len(line) <= width:
+        return line
+    out, cur = [], ""
+    for part in line.split(" | "):
+        cand = part if not cur else cur + " | " + part
+        if len(cand) > width and cur:
+            out.append(cur)
+            cur = part
+        else:
+            cur = cand
+    if cur:
+        out.append(cur)
+    final: List[str] = []
+    for ln in out:
+        final.extend(textwrap.wrap(ln, width=width) or [ln])
+    return "\n".join(final)
+
+
+def panel_title(ax, l1: str, l2: str, fs: float = 11.5) -> None:
+    ax.set_title(wrap_title(l1) + "\n" + wrap_title(l2), fontsize=fs, pad=7,
+                 linespacing=1.35)
 
 
 def arrow(ax, a: int, b: int, n: int, color: str, ls: str = "-",
-          lw: float = 1.8, off: float = 0.0, label: str = "") -> None:
+          lw: float = 3.0, off: float = 0.0, label: str = "") -> None:
     ax0, ay0 = xy(a, n)
     bx0, by0 = xy(b, n)
     x0, y0 = ax0 + 0.5 + off, ay0 + 0.5 + off
     x1, y1 = bx0 + 0.5 + off, by0 + 0.5 + off
-    ax.annotate("", xy=(x1, y1), xytext=(x0, y0), zorder=9,
+    ax.annotate("", xy=(x1, y1), xytext=(x0, y0), zorder=11,
                 arrowprops=dict(arrowstyle="-|>", color=color, lw=lw,
-                                linestyle=ls, shrinkA=3, shrinkB=3,
-                                mutation_scale=11))
+                                linestyle=ls, shrinkA=6, shrinkB=6,
+                                mutation_scale=26))
     if label:
-        ax.text((x0 + x1) / 2, (y0 + y1) / 2, label, fontsize=6, color=color,
-                ha="center", va="center", zorder=10,
-                bbox=dict(boxstyle="round,pad=0.08", fc="white", ec="none",
-                          alpha=0.75))
+        ax.text((x0 + x1) / 2, (y0 + y1) / 2, label, fontsize=11, color=color,
+                fontweight="bold", ha="center", va="center", zorder=12,
+                bbox=dict(boxstyle="circle,pad=0.20", fc="white", ec=color,
+                          lw=1.2, alpha=0.95))
+
+
+def legend_handles():
+    """Proxy artists for the legend strip: every glyph used on the boards."""
+    def dot(col):
+        return Line2D([], [], linestyle="none", marker="o", markersize=15,
+                      markerfacecolor=col, markeredgecolor="black",
+                      markeredgewidth=1.0)
+    return [
+        (dot(MOVER_C), "mover robot (white M)"),
+        (dot(HELPER_C), "helper robot (white H)"),
+        (Line2D([], [], linestyle="none", marker="s", markersize=14,
+                markerfacecolor=TARGET_C, markeredgecolor="black",
+                markeredgewidth=1.0), "target cell (white T)"),
+        (Line2D([], [], linestyle="none", marker="D", markersize=14,
+                markerfacecolor=PRED_C, markeredgecolor="black",
+                markeredgewidth=1.6), "cell the model predicted"),
+        (Line2D([], [], linestyle="none", marker="o", markersize=17,
+                markerfacecolor="none", markeredgecolor=TRUE_C,
+                markeredgewidth=3.5), "true cell (green ring)"),
+        (Line2D([], [], color=WALL_C, lw=4.0), "wall on a cell side"),
+        (Line2D([], [], color=GRID_C, lw=1.0), "cell border (grid)"),
+        (Line2D([], [], color=MOVER_C, lw=3.0), "true mover slide (numbered)"),
+        (Line2D([], [], color=HELPER_C, lw=3.0), "true helper slide"),
+        (Line2D([], [], color=PRED_C, lw=3.0, ls="--"),
+         "predicted (S,B) plan replayed"),
+    ]
 
 
 # ------------------------------------------------------- model, free-run run
@@ -344,96 +484,123 @@ def plan_trace(phys: ddata.FastPhysics, p1: int, p2: int, T: int, S: int,
 def make_figure(png: str, sp: ddata.Split, r: int, wall: np.ndarray,
                 probs: np.ndarray, pred: np.ndarray, tag: str,
                 true_moves: List[dict], tr: dict, pc: dict, n: int) -> None:
+    """2 x 4 panels of >= 5.5 in each + a legend strip and one colourbar.
+
+    Row 1: the model input and CoT steps 1-3; row 2: steps 4-6 and the plan.
+    """
     rec = sp.instances[r]
     p1, p2, T = (int(v) for v in sp.marks[r])
     cot = [int(v) for v in sp.cot[r]]
     d_star = int(sp.d_star[r])
     exact = bool(np.array_equal(pred, np.asarray(cot)))
 
-    fig, axes = plt.subplots(2, 4, figsize=(18.0, 10.6), layout="constrained")
-    axes = axes.ravel()
+    def c(cid: int) -> str:
+        x, y = xy(int(cid), n)
+        return f"({x},{y})"
 
-    # panel 0: the model input
+    fig = plt.figure(figsize=(24.0, 13.4), layout="constrained")
+    gs = fig.add_gridspec(3, 4, height_ratios=[1.0, 1.0, 0.17])
+    axes = [fig.add_subplot(gs[k // 4, k % 4]) for k in range(8)]
+    lg_ax = fig.add_subplot(gs[2, 0:3])
+    lg_ax.set_axis_off()
+    cb_host = fig.add_subplot(gs[2, 3])
+    cb_host.set_axis_off()
+
+    # ---------------------------------------------- panel 0: the model input
     ax = axes[0]
-    draw_board(ax, wall, n, cell_ids=True)
-    draw_marks(ax, p1, p2, T, n)
-    ax.set_title(f"model input: walls + marks\nM {fmt(p1,n)}  H {fmt(p2,n)}  "
-                 f"T {fmt(T,n)}   d* = {d_star}", fontsize=8)
+    draw_board(ax, wall, n)
+    draw_actors(ax, p1, p2, T, n, alpha=1.0)
+    panel_title(ax, "Model input: walls + the three marks",
+                f"M {c(p1)} | H {c(p2)} | T {c(T)} | d* = {d_star} slides")
 
-    ims = []
+    # ------------------------------------------------- panels 1-6: the steps
+    cmap = plt.get_cmap(HEAT_CMAP).copy()
+    cmap.set_bad("white")
+    im = None
     for t in range(6):
         ax = axes[t + 1]
         P = probs[t].reshape(n, n)
-        alpha = np.clip((np.log10(np.maximum(P, 1e-12)) - np.log10(HEAT_FLOOR))
-                        / (-np.log10(HEAT_FLOOR)), 0.0, 1.0)
-        im = ax.imshow(np.maximum(P, HEAT_FLOOR), extent=(0, n, n, 0),
-                       origin="upper", cmap="viridis",
+        im = ax.imshow(np.ma.masked_less(P, HEAT_FLOOR), extent=(0, n, n, 0),
+                       origin="upper", cmap=cmap,
                        norm=LogNorm(vmin=HEAT_FLOOR, vmax=1.0),
-                       alpha=alpha, interpolation="nearest", zorder=2)
-        ims.append(im)
+                       interpolation="nearest", zorder=2)
         draw_board(ax, wall, n)
-        draw_marks(ax, p1, p2, T, n, alpha=0.22, fs=6.0)
-        outline(ax, cot[t], n, TARGET_C, 3.0)                 # truth
-        outline(ax, int(pred[t]), n, PRED_C, 2.2, inset=0.14)  # prediction
+        draw_actors(ax, p1, p2, T, n, alpha=0.5, fs=13.0)
+        mark_true(ax, cot[t], n)
+        mark_pred(ax, int(pred[t]), n)
+        corner_box(ax, top_cells(probs[t], n, 3))
         ptrue = float(probs[t, cot[t]])
         rank = int((probs[t] > ptrue).sum()) + 1
-        fed = [int(v) for v in pred[:t]]
-        ok = "OK" if int(pred[t]) == cot[t] else "WRONG"
-        for cid in np.argsort(-probs[t])[:5]:
-            pv = float(probs[t, cid])
-            if pv < 5e-3:
-                continue
-            cx, cy = xy(int(cid), n)
-            ax.text(cx + 0.5, cy + 0.5, f"{pv:.2f}"[1:] if pv < 1 else "1.0",
-                    ha="center", va="center", fontsize=4.4, color="black",
-                    zorder=9)
-        ax.set_title(
-            f"step {t}: role = {ROLE_SHORT[t]} ({ROLE_NAMES[t]})\n"
-            f"fed: {fed} | pred {fmt(int(pred[t]),n)} | true {fmt(cot[t],n)} {ok}\n"
-            f"p(true)={ptrue:.3g} rank {rank} | p(pred)={float(probs[t].max()):.3g}",
-            fontsize=7.4)
+        ok = int(pred[t]) == cot[t]
+        fed = " ".join(f"{FED_LABEL[k]}={int(pred[k])}" for k in range(t))
+        verdict = (f"OK, p={ptrue:.2f}" if ok else
+                   f"WRONG, p(true)={ptrue:.3g} rank {rank}")
+        panel_title(
+            ax, f"Step {t + 1} of 6: {STEP_WHAT[t]}",
+            f"fed: {fed if fed else '(nothing yet)'} | predicted "
+            f"{c(int(pred[t]))} | true {c(cot[t])} | {verdict}")
 
-    # panel 7: the plan
+    # ------------------------------------------------------ panel 7: the plan
     ax = axes[7]
     draw_board(ax, wall, n)
-    draw_marks(ax, p1, p2, T, n, alpha=0.35, fs=7.0)
-    for mv in true_moves:
-        arrow(ax, mv["from"], mv["to"], n,
-              MOVER_C if mv["slot"] == 0 else HELPER_C, ls="-", lw=2.0,
-              label=f"{mv['i']+1}")
+    draw_actors(ax, p1, p2, T, n, alpha=0.5, fs=13.0)
+    mark_true(ax, cot[3], n)                       # true S
+    mark_true(ax, cot[5], n)                       # true B
+    cell_label(ax, cot[3], n, "S", TRUE_C, "bl")
+    cell_label(ax, cot[5], n, "B", TRUE_C, "bl")
     pS, pB = int(pred[3]), int(pred[5])
-    outline(ax, pS, n, PRED_C, 2.0, inset=0.08, ls="--")
-    outline(ax, pB, n, PRED_C, 2.0, inset=0.20, ls=":")
-    ax.text(xy(pS, n)[0] + 0.5, xy(pS, n)[1] + 0.85, "S'", fontsize=7,
-            color=PRED_C, ha="center", va="center", zorder=10)
-    ax.text(xy(pB, n)[0] + 0.5, xy(pB, n)[1] + 0.85, "B'", fontsize=7,
-            color=PRED_C, ha="center", va="center", zorder=10)
+    mark_pred(ax, pS, n)
+    mark_pred(ax, pB, n)
+    cell_label(ax, pS, n, "S'", PRED_C, "tr")
+    cell_label(ax, pB, n, "B'", PRED_C, "tr")
     if tr["valid"]:
         for mv in tr["approach"] + tr["leg3"]:
-            arrow(ax, mv["from"], mv["to"], n, PRED_C, ls="--", lw=1.5,
-                  off=0.16)
-    verdict = ("OPTIMAL" if pc["optimal"] else
-               ("VALID" if pc["valid"] else "INVALID"))
-    legs = pc["legs"]
-    ax.set_title(
-        f"plan — true moves solid (M red, H blue), predicted dashed orange\n"
-        f"true: {len(true_moves)} slides = d* {d_star} | predicted "
-        f"S'={fmt(pS,n)} B'={fmt(pB,n)}: {verdict}\n"
-        + (f"slides {pc['slides']} (approach {legs[1]} + leg3 {legs[2]})"
-           if pc["valid"] else f"{tr['reason'][:64]}"),
-        fontsize=7.4)
+            arrow(ax, mv["from"], mv["to"], n, PRED_C, ls="--", lw=2.4,
+                  off=0.17)
+    for mv in true_moves:
+        arrow(ax, mv["from"], mv["to"], n,
+              MOVER_C if mv["slot"] == 0 else HELPER_C, ls="-", lw=3.0,
+              label=f"{mv['i'] + 1}")
+    if pc["optimal"]:
+        pverdict = f"OPTIMAL ({pc['slides']} slides)"
+    elif pc["valid"]:
+        pverdict = f"VALID but {pc['slides']} slides > d* {d_star}"
+    else:
+        reason = tr["reason"]
+        pverdict = "INVALID: " + (reason if len(reason) <= 58
+                                  else reason[:57] + "\u2026")
+    panel_title(
+        ax, f"Plan: true moves = numbered solid arrows ({len(true_moves)} "
+            f"slides = d* {d_star})",
+        f"true S {c(cot[3])} B {c(cot[5])} | predicted S {c(pS)} B {c(pB)} | "
+        f"predicted plan: {pverdict}")
 
-    fig.colorbar(ims[0], ax=list(axes[1:7]), fraction=0.02, pad=0.01,
-                 label="softmax over the 256 cells (log scale)")
+    # ------------------------------------------------ legend + one colourbar
+    hs = legend_handles()
+    lg_ax.legend([h for h, _ in hs], [s for _, s in hs], loc="center", ncol=5,
+                 fontsize=12.5, frameon=True, handlelength=1.8,
+                 handletextpad=0.8, columnspacing=2.2, labelspacing=1.0,
+                 borderpad=0.9, title="how to read the boards",
+                 title_fontsize=13)
+    cax = cb_host.inset_axes([0.06, 0.52, 0.88, 0.20])
+    cb = fig.colorbar(im, cax=cax, orientation="horizontal",
+                      ticks=[1e-3, 1e-2, 1e-1, 1.0])
+    cb.ax.tick_params(labelsize=11)
+    cb.set_label("model probability of the cell, steps 1-6 (log scale; "
+                 "white = below 0.001)", fontsize=11.5)
+
+    def _sl(v):
+        return "?" if v is None else f"{v} slide" + ("" if int(v) == 1 else "s")
+
+    shape = (f"helper {_sl(rec.get('helper_slides'))}, "
+             f"mover {_sl(rec.get('mover_pre'))} before B, "
+             f"{rec.get('mover_post')} after")
     fig.suptitle(
-        f"{tag} | row {r} of split '{sp.name}' | env {rec.get('env_id')} | "
-        f"d* {d_star} | helper_slides {rec.get('helper_slides')} "
-        f"mover_pre {rec.get('mover_pre')} mover_post {rec.get('mover_post')} | "
-        f"alt_subgoals_dplus1 {rec.get('alt_subgoals_dplus1')} "
-        f"blind_candidates {rec.get('blind_candidates')} | "
-        f"exact-6 {'CORRECT' if exact else 'WRONG'}",
-        fontsize=11)
-    fig.savefig(png, dpi=130)
+        f"{tag} — row {r} of split '{sp.name}' | board {rec.get('env_id')} | "
+        f"d* = {d_star} | {shape} | "
+        f"result: {'CORRECT' if exact else 'WRONG'} (exact-6)",
+        fontsize=16)
+    fig.savefig(png, dpi=150)
     plt.close(fig)
 
 
